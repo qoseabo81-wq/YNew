@@ -31,7 +31,6 @@ const requestCore = createRequestCore();
 
 const {
   get,
-  post,
   jar,
   makeDefaults
 } = requestCore;
@@ -44,10 +43,55 @@ const authCore = createAuthCore({
 
 const REGION_MAP = authCore.REGION_MAP;
 
-const g = globalThis as Loose;
+type Loose = Record<string, any>;
+
+interface SessionState {
+  html: string;
+  cookies: Loose[];
+  userID: string | null;
+  responseUrl?: string;
+}
+
+interface FacebookPageAnalysis {
+  userID: string | null;
+  fb_dtsg: string | null;
+  region: string | null;
+  mqttEndpoint: string | null;
+  irisSeqID: string | null;
+  clientID: string | null;
+  isLoginPage: boolean;
+  isCheckpoint: boolean;
+  isErrorPage: boolean;
+}
+
+const DEFAULT_REQUEST_TIMEOUT = 30000;
+const DEFAULT_SESSION_ATTEMPTS = 3;
+const FACEBOOK_COOKIE_DOMAIN = ".facebook.com";
+
+const LOGIN_URL_PATTERNS = [
+  /\/login(?:\.php)?(?:[/?#]|$)/i,
+  /\/recover(?:\/|[/?#]|$)/i
+];
+
+const CHECKPOINT_URL_PATTERNS = [
+  /\/checkpoint(?:\/|[/?#]|$)/i,
+  /\/two_factor(?:\/|[/?#]|$)/i
+];
+
+const LOGIN_HTML_PATTERNS = [
+  /name=["']email["']/i,
+  /name=["']pass["']/i,
+  /id=["']login_form["']/i,
+  /login_form/i
+];
+
+const CHECKPOINT_HTML_PATTERNS = [
+  /checkpoint\/block/i,
+  /checkpoint\/\?/
+];
 
 /* -------------------------------------------------------------------------- */
-/* Helpers                                                                    */
+/* General helpers                                                            */
 /* -------------------------------------------------------------------------- */
 
 function errMsg(error: unknown): string {
@@ -62,30 +106,259 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isValidUID(uid: Loose): uid is string {
+function isValidUID(uid: unknown): uid is string {
   if (uid === undefined || uid === null) {
     return false;
   }
 
   const value = String(uid).trim();
 
-  if (!value || value === "0") {
+  return /^\d+$/.test(value) &&
+    /[1-9]/.test(value);
+}
+
+function normalizeUID(uid: unknown): string | null {
+  if (!isValidUID(uid)) {
+    return null;
+  }
+
+  return String(uid).trim();
+}
+
+function safeString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function getResponseUrl(response: Loose): string {
+  const candidates = [
+    response?.request?.res?.responseUrl,
+    response?.request?.responseURL,
+    response?.config?.url
+  ];
+
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate) {
+      try {
+        return new URL(
+          candidate,
+          "https://www.facebook.com"
+        ).toString();
+      } catch {
+        // Try the next candidate.
+      }
+    }
+  }
+
+  return "";
+}
+
+function isFacebookDomain(domain: unknown): boolean {
+  if (typeof domain !== "string") {
     return false;
   }
 
-  if (!/^\d+$/.test(value)) {
+  const normalized = domain
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, "")
+    .replace(/\.$/, "");
+
+  return normalized === "facebook.com" ||
+    normalized.endsWith(".facebook.com");
+}
+
+function isFacebookCookieDomain(domain: unknown): boolean {
+  if (typeof domain !== "string") {
     return false;
   }
 
-  return Number(value) > 0;
+  const normalized = domain.trim().toLowerCase();
+
+  return normalized === "facebook.com" ||
+    normalized === ".facebook.com" ||
+    isFacebookDomain(normalized);
 }
 
 /* -------------------------------------------------------------------------- */
-/* Region                                                                     */
+/* Facebook response analysis                                                 */
 /* -------------------------------------------------------------------------- */
 
 function parseRegion(html: string): string {
   return authCore.parseRegion(html);
+}
+
+function extractUIDFromHTML(body: unknown): string | null {
+  const html = safeString(body);
+
+  if (!html) {
+    return null;
+  }
+
+  const patterns = [
+    /"USER_ID"\s*:\s*"(\d+)"/,
+    /"USER_ID"\s*:\s*(\d+)/,
+    /\["CurrentUserInitialData",\[\],\{[\s\S]*?"USER_ID"\s*:\s*"(\d+)"/
+  ];
+
+  for (const pattern of patterns) {
+    const match = html.match(pattern);
+    const uid = normalizeUID(match?.[1]);
+
+    if (uid) {
+      return uid;
+    }
+  }
+
+  return null;
+}
+
+function extractDTSGFromHTML(html: string): string | null {
+  if (!html) {
+    return null;
+  }
+
+  const patterns = [
+    /"DTSGInitialData"[\s\S]{0,500}?"token"\s*:\s*"([^"]+)"/,
+    /"token"\s*:\s*"([^"]+)"[\s\S]{0,200}?"async_get_token"/,
+    /name=["']fb_dtsg["'][^>]*value=["']([^"']+)["']/i
+  ];
+
+  for (const pattern of patterns) {
+    const match = html.match(pattern);
+
+    if (match?.[1]) {
+      return match[1]
+        .replace(/\\u0026/g, "&")
+        .replace(/\\\//g, "/");
+    }
+  }
+
+  return null;
+}
+
+function extractMqttEndpointFromHTML(
+  html: string
+): string | null {
+  if (!html) {
+    return null;
+  }
+
+  const patterns = [
+    /"endpoint"\s*:\s*"((?:https?|wss?):\\?\/\\?\/[^"]+)"/i,
+    /"endpoint"\s*:\s*"([^"]*mqtt[^"]*)"/i,
+    /endpoint\\":\\"([^\\"]+)\\"/i
+  ];
+
+  for (const pattern of patterns) {
+    const match = html.match(pattern);
+
+    if (!match?.[1]) {
+      continue;
+    }
+
+    const endpoint = match[1]
+      .replace(/\\\//g, "/")
+      .replace(/\\u0026/g, "&");
+
+    try {
+      const parsed = new URL(endpoint);
+
+      if (
+        parsed.protocol === "wss:" ||
+        parsed.protocol === "ws:" ||
+        parsed.protocol === "https:"
+      ) {
+        return endpoint;
+      }
+    } catch {
+      // Ignore malformed endpoint values.
+    }
+  }
+
+  return null;
+}
+
+function extractIrisSeqIDFromHTML(
+  html: string
+): string | null {
+  if (!html) {
+    return null;
+  }
+
+  const patterns = [
+    /"irisSeqID"\s*:\s*"?(\d+)"?/i,
+    /"seqID"\s*:\s*"?(\d+)"?/i,
+    /"last_seq_id"\s*:\s*"?(\d+)"?/i
+  ];
+
+  for (const pattern of patterns) {
+    const match = html.match(pattern);
+
+    if (match?.[1] && /^\d+$/.test(match[1])) {
+      return match[1];
+    }
+  }
+
+  return null;
+}
+
+function extractMqttClientIDFromHTML(
+  html: string
+): string | null {
+  if (!html) {
+    return null;
+  }
+
+  const value = getFrom(
+    html,
+    '["MqttWebDeviceID",[],{"clientID":"',
+    '"'
+  );
+
+  return value ? String(value) : null;
+}
+
+function analyzeFacebookPage(
+  html: string,
+  responseUrl = ""
+): FacebookPageAnalysis {
+  const page = safeString(html);
+  const url = safeString(responseUrl);
+
+  const isCheckpoint =
+    CHECKPOINT_URL_PATTERNS.some(pattern => pattern.test(url)) ||
+    CHECKPOINT_HTML_PATTERNS.some(pattern => pattern.test(page));
+
+  const isLoginPage =
+    LOGIN_URL_PATTERNS.some(pattern => pattern.test(url)) ||
+    (
+      LOGIN_HTML_PATTERNS.some(pattern => pattern.test(page)) &&
+      !extractUIDFromHTML(page)
+    );
+
+  const isErrorPage =
+    !page ||
+    /temporarily unavailable|something went wrong|content isn't available/i.test(page);
+
+  let region: string | null = null;
+
+  try {
+    region = parseRegion(page) || null;
+  } catch {
+    region = null;
+  }
+
+  return {
+    userID: extractUIDFromHTML(page),
+    fb_dtsg: extractDTSGFromHTML(page),
+    region,
+    mqttEndpoint: extractMqttEndpointFromHTML(page),
+    irisSeqID: extractIrisSeqIDFromHTML(page),
+    clientID: extractMqttClientIDFromHTML(page),
+    isLoginPage,
+    isCheckpoint,
+    isErrorPage
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -138,7 +411,9 @@ async function tokens(
 /* Cookie helpers                                                             */
 /* -------------------------------------------------------------------------- */
 
-function normalizeCookieHeaderString(input: string): string[] {
+function normalizeCookieHeaderString(
+  input: string
+): string[] {
   return authCore.normalizeCookieHeaderString(input);
 }
 
@@ -147,6 +422,10 @@ function setJarFromPairs(
   pairs: string[],
   domain: string
 ) {
+  if (!isFacebookCookieDomain(domain)) {
+    throw new Error("Rejected non-Facebook cookie domain");
+  }
+
   return authCore.setJarFromPairs(
     targetJar,
     pairs,
@@ -154,112 +433,59 @@ function setJarFromPairs(
   );
 }
 
-function cookieHeaderFromJar(targetJar: Loose): string {
-  const urls = [
-    "https://www.facebook.com",
-    "https://m.facebook.com"
-  ];
-
-  const seen = new Set<string>();
-  const parts: string[] = [];
-
-  for (const url of urls) {
-    let cookieString = "";
-
-    try {
-      if (
-        typeof targetJar?.getCookieStringSync === "function"
-      ) {
-        cookieString =
-          targetJar.getCookieStringSync(url) || "";
-      }
-    } catch {
-      cookieString = "";
-    }
-
-    if (!cookieString) {
-      continue;
-    }
-
-    for (const rawCookie of cookieString.split(";")) {
-      const cookie = rawCookie.trim();
-
-      if (!cookie) {
-        continue;
-      }
-
-      const eq = cookie.indexOf("=");
-
-      if (eq <= 0) {
-        continue;
-      }
-
-      const name = cookie.slice(0, eq).trim();
-
-      if (!name || seen.has(name)) {
-        continue;
-      }
-
-      seen.add(name);
-      parts.push(cookie);
-    }
+function cookieHeaderFromJar(
+  targetJar: Loose
+): string {
+  if (
+    !targetJar ||
+    typeof targetJar.getCookieStringSync !== "function"
+  ) {
+    return "";
   }
 
-  return parts.join("; ");
+  /*
+   * Use one canonical URL. Combining cookie strings from
+   * different hosts can incorrectly merge same-name cookies
+   * that belong to different paths or domains.
+   */
+  try {
+    return targetJar.getCookieStringSync(
+      "https://www.facebook.com/"
+    ) || "";
+  } catch (error) {
+    logger(
+      `COOKIE: Failed to read cookie jar: ${errMsg(error)}`,
+      "warn"
+    );
+
+    return "";
+  }
 }
 
-/* -------------------------------------------------------------------------- */
-/* UID extraction                                                             */
-/* -------------------------------------------------------------------------- */
-
-function getUIDFromCookies(cookies: Loose[]): string | null {
+function getUIDFromCookies(
+  cookies: Loose[]
+): string | null {
   if (!Array.isArray(cookies)) {
     return null;
   }
 
-  const candidates = [
-    "i_user",
-    "c_user"
-  ];
+  /*
+   * c_user is the primary logged-in account identifier.
+   * i_user can represent an impersonated identity, so it
+   * must not take precedence over c_user.
+   */
+  const candidates = ["c_user", "i_user"];
 
   for (const name of candidates) {
-    const cookie = cookies.find(
-      (item: Loose) =>
-        item &&
-        (
-          item.key === name ||
-          item.name === name
-        )
+    const cookie = cookies.find((item: Loose) =>
+      item &&
+      (item.key === name || item.name === name)
     );
 
-    if (cookie && isValidUID(cookie.value)) {
-      return String(cookie.value);
-    }
-  }
+    const uid = normalizeUID(cookie?.value);
 
-  return null;
-}
-
-function getUIDFromHTML(body: Loose): string | null {
-  const html =
-    typeof body === "string"
-      ? body
-      : String(body ?? "");
-
-  if (!html) {
-    return null;
-  }
-
-  const patterns = [
-    /"USER_ID"\s*:\s*"(\d+)"/,
-    /\["CurrentUserInitialData",\[\],\{.*?"USER_ID":"(\d+)".*?\},\d+\]/
-  ];
-
-  for (const pattern of patterns) {
-    const match = html.match(pattern);
-
-    if (match?.[1] && isValidUID(match[1])) {
-      return match[1];
+    if (uid) {
+      return uid;
     }
   }
 
@@ -274,10 +500,9 @@ async function getUIDFromJar(
       return null;
     }
 
-    const cookies =
-      await targetJar.getCookies(
-        "https://www.facebook.com"
-      );
+    const cookies = await targetJar.getCookies(
+      "https://www.facebook.com/"
+    );
 
     return getUIDFromCookies(cookies);
   } catch {
@@ -286,7 +511,7 @@ async function getUIDFromJar(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Cookie conversion                                                          */
+/* Cookie input normalization                                                 */
 /* -------------------------------------------------------------------------- */
 
 function cookieInputToPairs(input: Loose): string[] {
@@ -305,40 +530,16 @@ function cookieInputToPairs(input: Loose): string[] {
           return cookie;
         }
 
-        if (
-          cookie &&
-          typeof cookie === "object"
-        ) {
-          const key =
-            cookie.key ||
-            cookie.name;
-
-          const value =
-            cookie.value;
-
-          if (
-            key &&
-            value !== undefined &&
-            value !== null
-          ) {
-            return `${key}=${value}`;
-          }
+        if (!cookie || typeof cookie !== "object") {
+          return null;
         }
 
-        return null;
-      })
-      .filter(
-        (value): value is string =>
-          Boolean(value)
-      );
-  }
+        const key = cookie.key || cookie.name;
+        const value = cookie.value;
 
-  if (
-    typeof input === "object"
-  ) {
-    return Object.entries(input)
-      .map(([key, value]) => {
         if (
+          typeof key !== "string" ||
+          !/^[a-zA-Z0-9_-]+$/.test(key) ||
           value === undefined ||
           value === null
         ) {
@@ -347,15 +548,27 @@ function cookieInputToPairs(input: Loose): string[] {
 
         return `${key}=${String(value)}`;
       })
-      .filter(
-        (value): value is string =>
-          Boolean(value)
-      );
+      .filter((value): value is string => Boolean(value));
+  }
+
+  if (typeof input === "object") {
+    return Object.entries(input)
+      .map(([key, value]) => {
+        if (
+          !/^[a-zA-Z0-9_-]+$/.test(key) ||
+          value === undefined ||
+          value === null
+        ) {
+          return null;
+        }
+
+        return `${key}=${String(value)}`;
+      })
+      .filter((value): value is string => Boolean(value));
   }
 
   return [];
 }
-
 /* -------------------------------------------------------------------------- */
 /* AppState → Cookie jar                                                       */
 /* -------------------------------------------------------------------------- */
@@ -365,7 +578,14 @@ async function setJarCookies(
   appstate: Loose[]
 ): Promise<void> {
   if (!Array.isArray(appstate)) {
-    return;
+    throw new TypeError("AppState must be an array");
+  }
+
+  if (
+    !targetJar ||
+    typeof targetJar.setCookie !== "function"
+  ) {
+    throw new Error("Cookie jar does not support setCookie");
   }
 
   const tasks: Promise<unknown>[] = [];
@@ -375,15 +595,12 @@ async function setJarCookies(
       continue;
     }
 
-    const name =
-      cookie.name ||
-      cookie.key;
-
-    const value =
-      cookie.value;
+    const name = cookie.name || cookie.key;
+    const value = cookie.value;
 
     if (
-      !name ||
+      typeof name !== "string" ||
+      !/^[a-zA-Z0-9_-]+$/.test(name) ||
       value === undefined ||
       value === null
     ) {
@@ -391,49 +608,59 @@ async function setJarCookies(
     }
 
     const cookieDomain =
-      cookie.domain ||
-      ".facebook.com";
+      cookie.domain || FACEBOOK_COOKIE_DOMAIN;
+
+    if (!isFacebookCookieDomain(cookieDomain)) {
+      logger(
+        `COOKIE: Rejected cookie with non-Facebook domain: ${String(cookieDomain)}`,
+        "warn"
+      );
+      continue;
+    }
 
     const cookiePath =
-      cookie.path ||
-      "/";
+      typeof cookie.path === "string" &&
+      cookie.path.startsWith("/") &&
+      !/[\r\n;]/.test(cookie.path)
+        ? cookie.path
+        : "/";
 
-    let expires = "";
+    const normalizedDomain =
+      String(cookieDomain)
+        .trim()
+        .toLowerCase()
+        .replace(/^\./, "");
+
+    const host =
+      normalizedDomain === "facebook.com"
+        ? "www.facebook.com"
+        : normalizedDomain;
+
+    const cookieParts = [
+      `${name}=${String(value)}`,
+      `Domain=${cookieDomain}`,
+      `Path=${cookiePath}`
+    ];
 
     if (
       cookie.expirationDate !== undefined &&
       cookie.expirationDate !== null
     ) {
-      try {
-        const raw =
-          Number(cookie.expirationDate);
+      const raw = Number(cookie.expirationDate);
 
-        if (Number.isFinite(raw)) {
-          const date =
-            raw < 2_000_000_000
-              ? new Date(raw * 1000)
-              : new Date(raw);
+      if (Number.isFinite(raw) && raw > 0) {
+        const date = new Date(
+          raw < 2_000_000_000
+            ? raw * 1000
+            : raw
+        );
 
-          if (!Number.isNaN(date.getTime())) {
-            expires =
-              `; Expires=${date.toUTCString()}`;
-          }
+        if (!Number.isNaN(date.getTime())) {
+          cookieParts.push(
+            `Expires=${date.toUTCString()}`
+          );
         }
-      } catch {
-        // Ignore invalid expiration.
       }
-    }
-
-    const cookieParts = [
-      `${name}=${value}`,
-      `Domain=${cookieDomain}`,
-      `Path=${cookiePath}`
-    ];
-
-    if (expires) {
-      cookieParts.push(
-        expires.slice(2)
-      );
     }
 
     if (cookie.secure === true) {
@@ -445,9 +672,7 @@ async function setJarCookies(
     }
 
     if (cookie.sameSite) {
-      const sameSite =
-        String(cookie.sameSite)
-          .toLowerCase();
+      const sameSite = String(cookie.sameSite).toLowerCase();
 
       if (
         sameSite === "strict" ||
@@ -463,38 +688,33 @@ async function setJarCookies(
       }
     }
 
-    const host =
-      cookieDomain.replace(/^\./, "");
+    const cookieString = cookieParts.join("; ");
+    const url = `https://${host}${cookiePath}`;
 
-    const urls = [
-      `https://${host}${cookiePath}`,
-      `https://www.${host}${cookiePath}`
-    ];
+    try {
+      const result = targetJar.setCookie(
+        cookieString,
+        url
+      );
 
-    for (const url of urls) {
-      try {
-        if (
-          typeof targetJar?.setCookie ===
-          "function"
-        ) {
-          const result =
-            targetJar.setCookie(
-              cookieParts.join("; "),
-              url
+      if (
+        result &&
+        typeof result.then === "function"
+      ) {
+        tasks.push(
+          Promise.resolve(result).catch(error => {
+            logger(
+              `COOKIE: Failed to install ${name}: ${errMsg(error)}`,
+              "warn"
             );
-
-          if (
-            result &&
-            typeof result.then === "function"
-          ) {
-            tasks.push(
-              result.catch(() => undefined)
-            );
-          }
-        }
-      } catch {
-        // Ignore individual invalid cookies.
+          })
+        );
       }
+    } catch (error) {
+      logger(
+        `COOKIE: Failed to install ${name}: ${errMsg(error)}`,
+        "warn"
+      );
     }
   }
 
@@ -507,116 +727,266 @@ async function setJarCookies(
 /* Session validation                                                         */
 /* -------------------------------------------------------------------------- */
 
-interface SessionState {
-  html: string;
-  cookies: Loose[];
-  userID: string | null;
+function createSessionState(
+  html: string,
+  cookies: Loose[],
+  responseUrl = ""
+): SessionState {
+  const analysis = analyzeFacebookPage(
+    html,
+    responseUrl
+  );
+
+  const cookieUID = getUIDFromCookies(cookies);
+  const htmlUID = analysis.userID;
+
+  if (
+    cookieUID &&
+    htmlUID &&
+    cookieUID !== htmlUID
+  ) {
+    throw new Error(
+      `Facebook session UID mismatch: cookie=${cookieUID}, page=${htmlUID}`
+    );
+  }
+
+  if (analysis.isCheckpoint) {
+    throw new Error(
+      "Facebook checkpoint detected; manual account verification may be required"
+    );
+  }
+
+  if (analysis.isLoginPage) {
+    return {
+      html,
+      cookies,
+      userID: null,
+      responseUrl
+    };
+  }
+
+  /*
+   * A page UID is stronger evidence than cookies alone.
+   * If the HTML contains no UID, a cookie UID is accepted
+   * only after a normal Facebook response was received.
+   */
+  const userID = htmlUID || cookieUID;
+
+  return {
+    html,
+    cookies,
+    userID,
+    responseUrl
+  };
 }
 
 async function readFacebookSession(
   targetJar: Loose,
-  html = ""
+  html = "",
+  responseUrl = ""
 ): Promise<SessionState> {
   let cookies: Loose[] = [];
 
   try {
-    if (
-      typeof targetJar?.getCookies ===
-      "function"
-    ) {
-      cookies =
-        await targetJar.getCookies(
-          "https://www.facebook.com"
+    if (typeof targetJar?.getCookies === "function") {
+      cookies = await targetJar.getCookies(
+        "https://www.facebook.com/"
+      );
+    }
+  } catch (error) {
+    logger(
+      `SESSION: Unable to read cookies: ${errMsg(error)}`,
+      "warn"
+    );
+  }
+
+  return createSessionState(
+    html,
+    Array.isArray(cookies) ? cookies : [],
+    responseUrl
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Request timeout and retry                                                   */
+/* -------------------------------------------------------------------------- */
+
+async function withTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutHandle = setTimeout(() => {
+      reject(
+        new Error(`${label} timed out after ${timeoutMs}ms`)
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([
+      operation,
+      timeout
+    ]);
+  } finally {
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+    }
+  }
+}
+
+function retryDelay(attempt: number): number {
+  const base = 1000;
+  const maximum = 12000;
+
+  return Math.min(
+    maximum,
+    base * Math.pow(2, Math.max(0, attempt - 1))
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Facebook session refresh                                                    */
+/* -------------------------------------------------------------------------- */
+
+async function refreshFacebookSession(
+  targetJar: Loose,
+  globalOptions: Loose,
+  attempts = DEFAULT_SESSION_ATTEMPTS
+): Promise<SessionState> {
+  const maxAttempts = Math.max(
+    1,
+    Math.min(5, Math.floor(Number(attempts) || 1))
+  );
+
+  let lastHtml = "";
+  let lastUrl = "";
+  let lastError: unknown = null;
+
+  for (
+    let attempt = 1;
+    attempt <= maxAttempts;
+    attempt++
+  ) {
+    try {
+      const response = await withTimeout(
+        get(
+          "https://www.facebook.com/",
+          targetJar,
+          null,
+          globalOptions
+        ).then(saveCookies(targetJar)),
+        DEFAULT_REQUEST_TIMEOUT,
+        "Facebook session request"
+      );
+
+      lastHtml =
+        typeof response?.data === "string"
+          ? response.data
+          : String(response?.data ?? "");
+
+      lastUrl = getResponseUrl(response);
+
+      const analysis = analyzeFacebookPage(
+        lastHtml,
+        lastUrl
+      );
+
+      if (analysis.isCheckpoint) {
+        throw new Error(
+          "Facebook checkpoint detected during session validation"
         );
+      }
+
+      if (analysis.isLoginPage) {
+        lastError = new Error(
+          "Facebook redirected to the login page"
+        );
+      } else if (analysis.isErrorPage) {
+        lastError = new Error(
+          "Facebook returned an empty or error page"
+        );
+      } else {
+        const session = await readFacebookSession(
+          targetJar,
+          lastHtml,
+          lastUrl
+        );
+
+        if (session.userID) {
+          return session;
+        }
+
+        lastError = new Error(
+          "Facebook response did not contain a valid account UID"
+        );
+      }
+    } catch (error) {
+      lastError = error;
+
+      logger(
+        `SESSION: Refresh attempt ${attempt}/${maxAttempts} failed: ${errMsg(error)}`,
+        "warn"
+      );
+
+      /*
+       * A UID mismatch or checkpoint is a security/session
+       * integrity failure. Retrying the same cookies cannot
+       * safely resolve it.
+       */
+      const message = errMsg(error);
+
+      if (
+        /UID mismatch|checkpoint detected/i.test(message)
+      ) {
+        throw error;
+      }
+    }
+
+    if (attempt < maxAttempts) {
+      await sleep(retryDelay(attempt));
+    }
+  }
+
+  if (lastError) {
+    logger(
+      `SESSION: Facebook session could not be validated: ${errMsg(lastError)}`,
+      "warn"
+    );
+  }
+
+  /*
+   * Return the observed response and cookies for diagnosis.
+   * No userID is fabricated when validation failed.
+   */
+  let cookies: Loose[] = [];
+
+  try {
+    if (typeof targetJar?.getCookies === "function") {
+      cookies = await targetJar.getCookies(
+        "https://www.facebook.com/"
+      );
     }
   } catch {
     cookies = [];
   }
 
-  const cookieUID =
-    getUIDFromCookies(cookies);
-
-  const htmlUID =
-    getUIDFromHTML(html);
-
-  const userID =
-    isValidUID(htmlUID)
-      ? htmlUID
-      : isValidUID(cookieUID)
-        ? cookieUID
-        : null;
-
   return {
-    html,
-    cookies,
-    userID
+    html: lastHtml,
+    cookies: Array.isArray(cookies) ? cookies : [],
+    userID: null,
+    responseUrl: lastUrl
   };
 }
-
-async function refreshFacebookSession(
-  targetJar: Loose,
-  globalOptions: Loose,
-  attempts = 2
-): Promise<SessionState> {
-  let lastHtml = "";
-
-  for (
-    let attempt = 1;
-    attempt <= attempts;
-    attempt++
-  ) {
-    try {
-      const response =
-        await get(
-          "https://www.facebook.com/",
-          targetJar,
-          null,
-          globalOptions
-        ).then(
-          saveCookies(targetJar)
-        );
-
-      lastHtml =
-        response?.data
-          ? String(response.data)
-          : "";
-
-      const session =
-        await readFacebookSession(
-          targetJar,
-          lastHtml
-        );
-
-      if (session.userID) {
-        return session;
-      }
-
-      if (attempt < attempts) {
-        await sleep(1000 * attempt);
-      }
-    } catch (error) {
-      logger(
-        `Session refresh attempt ${attempt} failed: ${errMsg(error)}`,
-        "warn"
-      );
-
-      if (attempt < attempts) {
-        await sleep(1000 * attempt);
-      }
-    }
-  }
-
-  return readFacebookSession(
-    targetJar,
-    lastHtml
-  );
-}
-
 /* -------------------------------------------------------------------------- */
 /* Database AppState backup                                                   */
 /* -------------------------------------------------------------------------- */
 
 let uniqueIndexEnsured = false;
+let uniqueIndexPromise: Promise<boolean> | null = null;
 
 function getBackupModel(): Loose | null {
   try {
@@ -630,16 +1000,11 @@ function getBackupModel(): Loose | null {
 
     const sequelize = models.sequelize;
 
-    if (
-      typeof sequelize.define !== "function"
-    ) {
+    if (typeof sequelize.define !== "function") {
       return null;
     }
 
-    if (
-      sequelize.models &&
-      sequelize.models.AppStateBackup
-    ) {
+    if (sequelize.models?.AppStateBackup) {
       return sequelize.models.AppStateBackup;
     }
 
@@ -654,81 +1019,148 @@ function getBackupModel(): Loose | null {
         ? DataTypes.TEXT("long")
         : DataTypes.TEXT;
 
-    try {
-      return sequelize.define(
-        "AppStateBackup",
-        {
-          id: {
-            type: DataTypes.INTEGER,
-            primaryKey: true,
-            autoIncrement: true
-          },
-
-          userID: {
-            type: DataTypes.STRING,
-            allowNull: false
-          },
-
-          type: {
-            type: DataTypes.STRING,
-            allowNull: false
-          },
-
-          data: {
-            type: LongText
-          }
+    return sequelize.define(
+      "AppStateBackup",
+      {
+        id: {
+          type: DataTypes.INTEGER,
+          primaryKey: true,
+          autoIncrement: true
         },
-        {
-          tableName: "app_state_backups",
-          timestamps: true
-        }
-      );
-    } catch (error) {
-      logger(
-        `Failed to define AppStateBackup: ${errMsg(error)}`,
-        "warn"
-      );
 
-      return null;
-    }
-  } catch {
+        userID: {
+          type: DataTypes.STRING,
+          allowNull: false
+        },
+
+        type: {
+          type: DataTypes.STRING,
+          allowNull: false
+        },
+
+        data: {
+          type: LongText,
+          allowNull: false
+        }
+      },
+      {
+        tableName: "app_state_backups",
+        timestamps: true,
+        indexes: [
+          {
+            unique: true,
+            fields: ["userID", "type"],
+            name: "app_state_user_type_unique"
+          }
+        ]
+      }
+    );
+  } catch (error) {
+    logger(
+      `SESSION: Failed to initialize backup model: ${errMsg(error)}`,
+      "warn"
+    );
+
     return null;
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Unique backup index                                                        */
+/* -------------------------------------------------------------------------- */
+
 async function ensureUniqueIndex(
   sequelize: Loose
-): Promise<void> {
-  if (
-    uniqueIndexEnsured ||
-    !sequelize ||
-    typeof sequelize.getQueryInterface !==
-      "function"
-  ) {
-    return;
+): Promise<boolean> {
+  if (uniqueIndexEnsured) {
+    return true;
   }
 
-  try {
-    const queryInterface =
-      sequelize.getQueryInterface();
+  if (uniqueIndexPromise) {
+    return uniqueIndexPromise;
+  }
 
-    await queryInterface.addIndex(
-      "app_state_backups",
-      ["userID", "type"],
-      {
-        unique: true,
-        name: "app_state_user_type_unique"
+  uniqueIndexPromise = (async () => {
+    try {
+      if (
+        !sequelize ||
+        typeof sequelize.getQueryInterface !== "function"
+      ) {
+        return false;
       }
-    );
-  } catch {
-    /*
-     * The index may already exist.
-     * This should never prevent login.
-     */
-  }
 
-  uniqueIndexEnsured = true;
+      const queryInterface =
+        sequelize.getQueryInterface();
+
+      /*
+       * Check existing indexes first. This avoids treating
+       * "index already exists" as a failed initialization.
+       */
+      if (typeof queryInterface.showIndex === "function") {
+        try {
+          const indexes = await queryInterface.showIndex(
+            "app_state_backups"
+          );
+
+          const existing = Array.isArray(indexes)
+            ? indexes.find((index: Loose) => {
+                const fields = Array.isArray(index.fields)
+                  ? index.fields.map((field: Loose) =>
+                      typeof field === "string"
+                        ? field
+                        : field?.attribute || field?.name
+                    )
+                  : [];
+
+                return (
+                  index.unique === true &&
+                  fields.includes("userID") &&
+                  fields.includes("type")
+                );
+              })
+            : null;
+
+          if (existing) {
+            uniqueIndexEnsured = true;
+            return true;
+          }
+        } catch {
+          /*
+           * Some dialects may not support showIndex.
+           * Continue with addIndex.
+           */
+        }
+      }
+
+      await queryInterface.addIndex(
+        "app_state_backups",
+        ["userID", "type"],
+        {
+          unique: true,
+          name: "app_state_user_type_unique"
+        }
+      );
+
+      uniqueIndexEnsured = true;
+      return true;
+    } catch (error) {
+      logger(
+        `SESSION: Unique backup index could not be ensured: ${errMsg(error)}`,
+        "warn"
+      );
+
+      return false;
+    } finally {
+      uniqueIndexPromise = null;
+    }
+  })();
+
+  return uniqueIndexPromise;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Atomic backup upsert                                                       */
+/* -------------------------------------------------------------------------- */
 
 async function upsertBackup(
   Model: Loose,
@@ -736,107 +1168,135 @@ async function upsertBackup(
   type: string,
   data: string
 ): Promise<void> {
-  const normalizedUserID =
-    String(userID || "");
+  const normalizedUserID = normalizeUID(userID);
 
   if (!normalizedUserID) {
+    throw new Error(
+      "Cannot save backup without a valid account UID"
+    );
+  }
+
+  if (
+    typeof type !== "string" ||
+    !type.trim()
+  ) {
+    throw new Error("Backup type is required");
+  }
+
+  const values = {
+    userID: normalizedUserID,
+    type: type.trim(),
+    data
+  };
+
+  /*
+   * Sequelize upsert uses the unique constraint to perform
+   * an insert-or-update operation without a find/create race.
+   */
+  if (typeof Model.upsert === "function") {
+    await Model.upsert(values);
     return;
   }
 
-  const where = {
-    userID: normalizedUserID,
-    type
-  };
-
-  try {
-    const existing =
-      await Model.findOne({ where });
-
-    if (existing) {
-      await existing.update({ data });
-      return;
+  /*
+   * Compatibility fallback for unusual Sequelize model
+   * implementations that do not expose upsert.
+   */
+  const existing = await Model.findOne({
+    where: {
+      userID: normalizedUserID,
+      type: values.type
     }
+  });
 
-    await Model.create({
-      ...where,
-      data
-    });
-  } catch (error) {
-    /*
-     * A race condition can happen if two login
-     * operations create the same backup together.
-     *
-     * Retry as update instead of killing login.
-     */
-    try {
-      const existing =
-        await Model.findOne({ where });
-
-      if (existing) {
-        await existing.update({ data });
-        return;
-      }
-    } catch {
-      // Ignore backup race.
-    }
-
-    throw error;
+  if (existing) {
+    await existing.update({ data });
+    return;
   }
+
+  await Model.create(values);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Save AppState backup                                                       */
+/* -------------------------------------------------------------------------- */
 
 async function backupAppStateSQL(
   targetJar: Loose,
   userID: Loose
 ): Promise<void> {
   try {
-    if (!userID) {
+    const normalizedUserID = normalizeUID(userID);
+
+    if (!normalizedUserID) {
+      logger(
+        "SESSION: Backup skipped because account UID is invalid",
+        "warn"
+      );
       return;
     }
 
-    const Model =
-      getBackupModel();
+    const Model = getBackupModel();
 
-    if (
-      !Model ||
-      !models?.sequelize
-    ) {
+    if (!Model || !models?.sequelize) {
+      logger(
+        "SESSION: Backup skipped because database is unavailable",
+        "warn"
+      );
       return;
     }
 
     await Model.sync();
 
-    await ensureUniqueIndex(
+    const indexReady = await ensureUniqueIndex(
       models.sequelize
     );
 
-    const appState =
-      getAppState(targetJar);
+    if (!indexReady) {
+      logger(
+        "SESSION: Unique index unavailable; backup will use compatibility fallback",
+        "warn"
+      );
+    }
 
-    const cookieHeader =
-      cookieHeaderFromJar(targetJar);
+    const appState = getAppState(targetJar);
+    const cookieHeader = cookieHeaderFromJar(targetJar);
+
+    if (
+      !Array.isArray(appState) ||
+      appState.length === 0
+    ) {
+      logger(
+        "SESSION: AppState backup skipped because cookie jar is empty",
+        "warn"
+      );
+      return;
+    }
 
     await upsertBackup(
       Model,
-      userID,
+      normalizedUserID,
       "appstate",
-      JSON.stringify(appState || [])
+      JSON.stringify(appState)
     );
 
-    await upsertBackup(
-      Model,
-      userID,
-      "cookie",
-      cookieHeader
-    );
+    if (cookieHeader) {
+      await upsertBackup(
+        Model,
+        normalizedUserID,
+        "cookie",
+        cookieHeader
+      );
+    }
 
     logger(
-      `SESSION: Backup saved for UID ${userID}`,
+      `SESSION: Backup saved for UID ${normalizedUserID}`,
       "info"
     );
   } catch (error) {
     /*
-     * Backup failure must not terminate a valid
-     * Facebook session.
+     * Database backup is optional. A database outage must
+     * never invalidate an otherwise verified Facebook login.
      */
     logger(
       `SESSION: Backup failed: ${errMsg(error)}`,
@@ -854,28 +1314,34 @@ async function getLatestBackup(
   type: string
 ): Promise<string | null> {
   try {
-    const Model =
-      getBackupModel();
+    const normalizedUserID = normalizeUID(userID);
+
+    if (!normalizedUserID) {
+      return null;
+    }
+
+    const Model = getBackupModel();
 
     if (!Model) {
       return null;
     }
 
-    const row =
-      await Model.findOne({
-        where: {
-          userID: String(userID || ""),
-          type
-        }
-      });
+    const row = await Model.findOne({
+      where: {
+        userID: normalizedUserID,
+        type
+      }
+    });
 
     if (!row) {
       return null;
     }
 
-    return (
-      (row as Loose).data ?? null
-    );
+    const data = (row as Loose).data;
+
+    return typeof data === "string"
+      ? data
+      : null;
   } catch (error) {
     logger(
       `SESSION: Failed to read ${type} backup: ${errMsg(error)}`,
@@ -886,103 +1352,87 @@ async function getLatestBackup(
   }
 }
 
-async function getLatestBackupAny(
-  type: string
-): Promise<string | null> {
-  try {
-    const Model =
-      getBackupModel();
-
-    if (!Model) {
-      return null;
-    }
-
-    const row =
-      await Model.findOne({
-        where: { type },
-        order: [
-          ["updatedAt", "DESC"]
-        ]
-      });
-
-    if (!row) {
-      return null;
-    }
-
-    return (
-      (row as Loose).data ?? null
-    );
-  } catch {
-    return null;
-  }
-}
-
 /* -------------------------------------------------------------------------- */
 /* Restore session from database                                              */
 /* -------------------------------------------------------------------------- */
 
 async function hydrateJarFromDB(
   targetJar: Loose,
-  userID?: Loose
+  userID?: Loose,
+  globalOptions: Loose = {}
 ): Promise<boolean> {
+  /*
+   * Never restore an arbitrary "latest" backup when the
+   * account UID is unknown. That could load another user's
+   * Facebook session into this login attempt.
+   */
+  const normalizedUserID = normalizeUID(userID);
+
+  if (!normalizedUserID) {
+    logger(
+      "SESSION: Database restore skipped because account UID is unknown",
+      "warn"
+    );
+    return false;
+  }
+
   try {
-    let cookieBackup: string | null = null;
-    let appStateBackup: string | null = null;
+    const cookieBackup = await getLatestBackup(
+      normalizedUserID,
+      "cookie"
+    );
 
-    if (userID) {
-      cookieBackup =
-        await getLatestBackup(
-          userID,
-          "cookie"
-        );
-
-      appStateBackup =
-        await getLatestBackup(
-          userID,
-          "appstate"
-        );
-    } else {
-      cookieBackup =
-        await getLatestBackupAny(
-          "cookie"
-        );
-
-      appStateBackup =
-        await getLatestBackupAny(
-          "appstate"
-        );
-    }
+    const appStateBackup = await getLatestBackup(
+      normalizedUserID,
+      "appstate"
+    );
 
     /* ----------------------------- Cookie first -------------------------- */
 
     if (cookieBackup) {
-      const pairs =
-        normalizeCookieHeaderString(
+      try {
+        const pairs = normalizeCookieHeaderString(
           cookieBackup
         );
 
-      if (pairs.length > 0) {
-        setJarFromPairs(
-          targetJar,
-          pairs,
-          ".facebook.com"
-        );
-
-        const session =
-          await refreshFacebookSession(
+        if (pairs.length > 0) {
+          setJarFromPairs(
             targetJar,
-            {},
+            pairs,
+            FACEBOOK_COOKIE_DOMAIN
+          );
+
+          const session = await refreshFacebookSession(
+            targetJar,
+            globalOptions,
             1
           );
 
-        if (session.userID) {
-          logger(
-            `SESSION: Restored from cookie backup, UID=${session.userID}`,
-            "info"
-          );
+          if (
+            session.userID === normalizedUserID
+          ) {
+            logger(
+              `SESSION: Restored cookie backup for UID ${normalizedUserID}`,
+              "info"
+            );
+            return true;
+          }
 
-          return true;
+          if (
+            session.userID &&
+            session.userID !== normalizedUserID
+          ) {
+            logger(
+              "SESSION: Cookie backup belongs to a different account; rejecting it",
+              "warn"
+            );
+          }
         }
+      } catch (error) {
+        logger(
+          `SESSION: Cookie backup rejected: ${errMsg(error)}`,
+          "warn"
+        );
       }
     }
 
@@ -990,32 +1440,45 @@ async function hydrateJarFromDB(
 
     if (appStateBackup) {
       try {
-        const parsed =
-          JSON.parse(
-            appStateBackup
+        const parsed: unknown = JSON.parse(
+          appStateBackup
+        );
+
+        if (!Array.isArray(parsed)) {
+          throw new Error(
+            "AppState backup is not a JSON array"
           );
+        }
 
-        if (Array.isArray(parsed)) {
-          await setJarCookies(
-            targetJar,
-            parsed
+        await setJarCookies(
+          targetJar,
+          parsed as Loose[]
+        );
+
+        const session = await refreshFacebookSession(
+          targetJar,
+          globalOptions,
+          1
+        );
+
+        if (
+          session.userID === normalizedUserID
+        ) {
+          logger(
+            `SESSION: Restored AppState backup for UID ${normalizedUserID}`,
+            "info"
           );
+          return true;
+        }
 
-          const session =
-            await refreshFacebookSession(
-              targetJar,
-              {},
-              1
-            );
-
-          if (session.userID) {
-            logger(
-              `SESSION: Restored from AppState backup, UID=${session.userID}`,
-              "info"
-            );
-
-            return true;
-          }
+        if (
+          session.userID &&
+          session.userID !== normalizedUserID
+        ) {
+          logger(
+            "SESSION: AppState backup belongs to a different account; rejecting it",
+            "warn"
+          );
         }
       } catch (error) {
         logger(
@@ -1035,7 +1498,6 @@ async function hydrateJarFromDB(
     return false;
   }
 }
-
 /* -------------------------------------------------------------------------- */
 /* API cookie installation                                                    */
 /* -------------------------------------------------------------------------- */
@@ -1044,23 +1506,22 @@ function installApiCookies(
   targetJar: Loose,
   response: Loose
 ): number {
-  let pairs: string[] = [];
-
-  if (response?.cookies) {
-    pairs =
-      cookieInputToPairs(
-        response.cookies
-      );
+  if (!response || typeof response !== "object") {
+    return 0;
   }
 
-  if (
-    pairs.length === 0 &&
-    response?.cookie
-  ) {
-    pairs =
-      cookieInputToPairs(
-        response.cookie
-      );
+  let pairs: string[] = [];
+
+  if (response.cookies) {
+    pairs = cookieInputToPairs(response.cookies);
+  }
+
+  if (!pairs.length && response.cookie) {
+    pairs = cookieInputToPairs(response.cookie);
+  }
+
+  if (!pairs.length && response.appState) {
+    pairs = cookieInputToPairs(response.appState);
   }
 
   if (!pairs.length) {
@@ -1070,7 +1531,7 @@ function installApiCookies(
   setJarFromPairs(
     targetJar,
     pairs,
-    ".facebook.com"
+    FACEBOOK_COOKIE_DOMAIN
   );
 
   return pairs.length;
@@ -1094,71 +1555,68 @@ async function performApiLogin(
   }
 
   logger(
-    `AUTH: Starting API login for ${email.slice(0, 3)}***`,
+    "AUTH: Starting API login",
     "info"
   );
 
-  const response =
-    await tokens(
-      email,
-      password,
-      twoFactor
-    );
+  const response = await tokens(
+    email,
+    password,
+    twoFactor
+  );
 
   if (
     !response ||
-    !response.status
+    response.status !== true
   ) {
     throw new Error(
       response?.message ||
-      "API login failed"
+      "API login failed: incomplete response"
     );
   }
 
-  const installed =
-    installApiCookies(
-      targetJar,
-      response
-    );
+  const installed = installApiCookies(
+    targetJar,
+    response
+  );
 
   if (!installed) {
     throw new Error(
-      "API login returned no usable cookies"
+      "API login returned no usable Facebook cookies"
     );
   }
 
-  logger(
-    `AUTH: Installed ${installed} cookies`,
-    "info"
-  );
-
   /*
-   * Give the cookie jar a moment to finish
-   * asynchronous writes before making the
-   * validation request.
+   * Allow asynchronous cookie-jar implementations
+   * to finish writing before session validation.
    */
   await sleep(300);
 
-  const session =
-    await refreshFacebookSession(
-      targetJar,
-      globalOptions,
-      3
-    );
+  const session = await refreshFacebookSession(
+    targetJar,
+    globalOptions,
+    DEFAULT_SESSION_ATTEMPTS
+  );
 
   if (!session.userID) {
     throw new Error(
-      "API login completed but Facebook session could not be validated"
+      "API login returned cookies, but Facebook did not validate the session"
     );
   }
 
+  const expectedUID =
+    normalizeUID(
+      response.userID ||
+      response.uid ||
+      response.id
+    );
+
   if (
-    session.html.includes(
-      "/checkpoint/block/?next"
-    )
+    expectedUID &&
+    expectedUID !== session.userID
   ) {
     throw new Error(
-      "Facebook returned a checkpoint"
+      `API login UID mismatch: expected=${expectedUID}, actual=${session.userID}`
     );
   }
 
@@ -1181,39 +1639,52 @@ async function tryAutoLoginIfNeeded(
   targetJar: Loose,
   hadAppStateInput = false
 ): Promise<SessionState> {
-  const currentSession =
-    await readFacebookSession(
+  const html =
+    typeof currentHtml === "string"
+      ? currentHtml
+      : "";
+
+  /*
+   * First validate the current response.
+   */
+  let currentSession: SessionState;
+
+  try {
+    currentSession = await readFacebookSession(
       targetJar,
-      typeof currentHtml === "string"
-        ? currentHtml
-        : ""
+      html,
+      ""
     );
+  } catch (error) {
+    throw new Error(
+      `Current session integrity check failed: ${errMsg(error)}`
+    );
+  }
 
   if (currentSession.userID) {
     return currentSession;
   }
 
   logger(
-    "AUTH: Current session is not valid, starting recovery",
+    "AUTH: Current session is invalid; starting recovery",
     "warn"
   );
 
   /* ---------------------------------------------------------------------- */
-  /* 1. Existing AppState                                                   */
+  /* 1. Recheck supplied AppState                                           */
   /* ---------------------------------------------------------------------- */
 
   if (hadAppStateInput) {
     try {
-      const session =
-        await refreshFacebookSession(
-          targetJar,
-          globalOptions,
-          2
-        );
+      const session = await refreshFacebookSession(
+        targetJar,
+        globalOptions,
+        2
+      );
 
       if (session.userID) {
         logger(
-          `AUTH: Existing AppState is valid, UID=${session.userID}`,
+          `AUTH: Supplied AppState validated, UID=${session.userID}`,
           "info"
         );
 
@@ -1221,52 +1692,66 @@ async function tryAutoLoginIfNeeded(
       }
     } catch (error) {
       logger(
-        `AUTH: Existing AppState validation failed: ${errMsg(error)}`,
+        `AUTH: Supplied AppState validation failed: ${errMsg(error)}`,
         "warn"
       );
     }
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 2. Database backup                                                     */
+  /* 2. Restore the matching account backup                                 */
   /* ---------------------------------------------------------------------- */
 
-  const restored =
-    await hydrateJarFromDB(
-      targetJar
+  const cookieUID =
+    getUIDFromCookies(
+      Array.isArray(currentCookies)
+        ? currentCookies
+        : []
     );
 
-  if (restored) {
-    const session =
-      await refreshFacebookSession(
+  const restoreUID =
+    cookieUID ||
+    await getUIDFromJar(targetJar);
+
+  if (restoreUID) {
+    const restored = await hydrateJarFromDB(
+      targetJar,
+      restoreUID,
+      globalOptions
+    );
+
+    if (restored) {
+      const session = await refreshFacebookSession(
         targetJar,
         globalOptions,
         2
       );
 
-    if (session.userID) {
-      logger(
-        `AUTH: Database session restored, UID=${session.userID}`,
-        "success"
-      );
+      if (
+        session.userID === restoreUID
+      ) {
+        logger(
+          `AUTH: Database session restored, UID=${session.userID}`,
+          "success"
+        );
 
-      return session;
+        return session;
+      }
     }
-
+  } else {
     logger(
-      "AUTH: Database backup exists but is no longer valid",
+      "AUTH: Skipping database restore because the account UID is unknown",
       "warn"
     );
   }
 
   /* ---------------------------------------------------------------------- */
-  /* 3. Credentials                                                         */
+  /* 3. Credentials-based login                                             */
   /* ---------------------------------------------------------------------- */
 
   if (
     config.autoLogin === false ||
-    String(config.autoLogin)
-      .toLowerCase() === "false"
+    String(config.autoLogin).toLowerCase() === "false"
   ) {
     throw new Error(
       "AppState expired — Auto-login is disabled"
@@ -1292,18 +1777,13 @@ async function tryAutoLoginIfNeeded(
     );
   }
 
-  const session =
-    await performApiLogin(
-      targetJar,
-      String(email),
-      String(password),
-      twoFactor
-        ? String(twoFactor)
-        : null,
-      globalOptions
-    );
-
-  return session;
+  return performApiLogin(
+    targetJar,
+    String(email),
+    String(password),
+    twoFactor ? String(twoFactor) : null,
+    globalOptions
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1317,49 +1797,35 @@ function createLoginContext(
     globalOptions,
     options: globalOptions,
     reconnectAttempts: 0,
+
     bypassAutomation: async function (
       response: Loose,
       targetJar: Loose
     ) {
       /*
-       * Do not attempt to bypass Facebook security
-       * or checkpoint mechanisms.
-       *
-       * We only normalize the response and allow
-       * the caller to validate the session normally.
+       * Do not bypass Facebook checkpoint or security
+       * verification. Detect it and leave the response
+       * available to the caller.
        */
-
       try {
         if (!response) {
           return response;
         }
 
         const responseUrl =
-          response?.request?.res?.responseUrl ||
-          (
-            response?.config?.baseURL
-              ? new URL(
-                  String(
-                    response.config.url || "/"
-                  ),
-                  String(
-                    response.config.baseURL
-                  )
-                ).toString()
-              : response?.config?.url || ""
-          );
+          getResponseUrl(response);
 
-        const url =
-          String(responseUrl || "");
+        const html =
+          typeof response.data === "string"
+            ? response.data
+            : "";
 
-        if (
-          url.includes(
-            "checkpoint/601051028565049"
-          ) ||
-          url.includes(
-            "/checkpoint/block/"
-          )
-        ) {
+        const analysis = analyzeFacebookPage(
+          html,
+          responseUrl
+        );
+
+        if (analysis.isCheckpoint) {
           logger(
             "AUTH: Facebook checkpoint detected",
             "warn"
@@ -1369,26 +1835,22 @@ function createLoginContext(
         }
 
         /*
-         * Keep cookies synchronized after every
-         * successful normal request.
+         * Synchronize cookie state after a normal
+         * Facebook response.
          */
-        try {
-          if (
-            typeof targetJar?.getCookies ===
-            "function"
-          ) {
-            await targetJar.getCookies(
-              "https://www.facebook.com"
-            );
-          }
-        } catch {
-          // Cookie synchronization is best-effort.
+        if (
+          targetJar &&
+          typeof targetJar.getCookies === "function"
+        ) {
+          await targetJar.getCookies(
+            "https://www.facebook.com/"
+          );
         }
 
         return response;
       } catch (error) {
         logger(
-          `AUTH: Session processing error: ${errMsg(error)}`,
+          `AUTH: Response processing warning: ${errMsg(error)}`,
           "warn"
         );
 
@@ -1401,7 +1863,7 @@ function createLoginContext(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Login                                                                      */
+/* Manual API login                                                           */
 /* -------------------------------------------------------------------------- */
 
 function makeLogin(
@@ -1429,27 +1891,15 @@ function makeLogin(
       );
     }
 
-    const session =
-      await performApiLogin(
-        targetJar,
-        String(username),
-        String(secret),
-        twoFactor
-          ? String(twoFactor)
-          : null,
-        globalOptions
-      );
-
-    if (!session.userID) {
-      throw new Error(
-        "Login succeeded but userID is missing"
-      );
-    }
-
-    return session;
+    return performApiLogin(
+      targetJar,
+      String(username),
+      String(secret),
+      twoFactor ? String(twoFactor) : null,
+      globalOptions
+    );
   };
 }
-
 /* -------------------------------------------------------------------------- */
 /* Main login helper                                                          */
 /* -------------------------------------------------------------------------- */
@@ -1465,8 +1915,7 @@ function loginHelper(
     api?: Loose
   ) => void
 ) {
-  const ui =
-    logger as Loose;
+  const ui = logger as Loose;
 
   const loginFlow = {
     spinner: null as Loose
@@ -1495,10 +1944,7 @@ function loginHelper(
   };
 
   const run = async () => {
-    if (
-      typeof ui.showBanner ===
-      "function"
-    ) {
+    if (typeof ui.showBanner === "function") {
       try {
         await ui.showBanner();
       } catch {
@@ -1510,87 +1956,68 @@ function loginHelper(
     /* 1. Prepare AppState                                                  */
     /* -------------------------------------------------------------------- */
 
-    let appStateInput =
-      appState;
+    let appStateInput: Loose = appState;
 
-    let userIDFromAppState:
-      string | null = null;
+    let userIDFromAppState: string | null = null;
 
     if (Array.isArray(appStateInput)) {
-      const userCookie =
-        appStateInput.find(
-          (cookie: Loose) =>
-            cookie &&
-            (
-              cookie.key === "c_user" ||
-              cookie.name === "c_user"
-            )
-        );
+      const userCookie = appStateInput.find(
+        (cookie: Loose) =>
+          cookie &&
+          (
+            cookie.key === "c_user" ||
+            cookie.name === "c_user"
+          )
+      );
 
-      if (
-        userCookie &&
-        isValidUID(userCookie.value)
-      ) {
-        userIDFromAppState =
-          String(userCookie.value);
+      if (userCookie && isValidUID(userCookie.value)) {
+        userIDFromAppState = String(userCookie.value);
       }
 
       /*
        * Normalize name -> key without modifying
-       * the original array.
+       * the original AppState array.
        */
-      appStateInput =
-        appStateInput.map(
-          (cookie: Loose) => {
-            if (
-              !cookie ||
-              typeof cookie !== "object"
-            ) {
-              return cookie;
-            }
-
-            if (
-              cookie.name &&
-              !cookie.key
-            ) {
-              return {
-                ...cookie,
-                key: cookie.name
-              };
-            }
-
+      appStateInput = appStateInput.map(
+        (cookie: Loose) => {
+          if (
+            !cookie ||
+            typeof cookie !== "object"
+          ) {
             return cookie;
           }
-        );
+
+          if (cookie.name && !cookie.key) {
+            return {
+              ...cookie,
+              key: cookie.name
+            };
+          }
+
+          return cookie;
+        }
+      );
     }
 
-    if (
-      typeof appStateInput ===
-      "string"
-    ) {
+    if (typeof appStateInput === "string") {
       try {
-        const parsed =
-          JSON.parse(appStateInput);
+        const parsed = JSON.parse(appStateInput);
 
         if (Array.isArray(parsed)) {
           appStateInput = parsed;
         }
       } catch {
         /*
-         * It may be a normal Cookie header.
-         * Convert it to the same representation
-         * used by the cookie jar.
+         * A non-JSON string may be a Cookie header.
          */
-        const pairs =
-          normalizeCookieHeaderString(
-            appStateInput
-          );
+        const pairs = normalizeCookieHeaderString(
+          appStateInput
+        );
 
         if (pairs.length) {
-          appStateInput =
-            pairs.map(pair => {
-              const index =
-                pair.indexOf("=");
+          appStateInput = pairs
+            .map(pair => {
+              const index = pair.indexOf("=");
 
               if (index <= 0) {
                 return null;
@@ -1599,16 +2026,17 @@ function loginHelper(
               return {
                 key: pair.slice(0, index),
                 value: pair.slice(index + 1),
-                domain: ".facebook.com",
+                domain: FACEBOOK_COOKIE_DOMAIN,
                 path: "/"
               };
-            }).filter(Boolean);
+            })
+            .filter(Boolean);
         }
       }
     }
 
     /* -------------------------------------------------------------------- */
-    /* 2. Install supplied cookies                                           */
+    /* 2. Install supplied cookies                                          */
     /* -------------------------------------------------------------------- */
 
     if (
@@ -1627,16 +2055,13 @@ function loginHelper(
     }
 
     if (Cookie) {
-      const cookiePairs =
-        cookieInputToPairs(
-          Cookie
-        );
+      const cookiePairs = cookieInputToPairs(Cookie);
 
       if (cookiePairs.length) {
         setJarFromPairs(
           jar,
           cookiePairs,
-          ".facebook.com"
+          FACEBOOK_COOKIE_DOMAIN
         );
 
         logger(
@@ -1647,37 +2072,31 @@ function loginHelper(
     }
 
     /* -------------------------------------------------------------------- */
-    /* 3. Initial session check                                              */
+    /* 3. Initial session check                                             */
     /* -------------------------------------------------------------------- */
 
-    if (
-      typeof ui.startSpinner ===
-      "function"
-    ) {
+    if (typeof ui.startSpinner === "function") {
       try {
-        loginFlow.spinner =
-          await ui.startSpinner(
-            "fca: Checking session status..."
-          );
+        loginFlow.spinner = await ui.startSpinner(
+          "fca: Checking session status..."
+        );
       } catch {
         loginFlow.spinner = null;
       }
     }
 
-    let session:
-      SessionState = {
-        html: "",
-        cookies: [],
-        userID: null
-      };
+    let session: SessionState = {
+      html: "",
+      cookies: [],
+      userID: null
+    };
 
     try {
-      session =
-        await refreshFacebookSession(
-          jar,
-          globalOptions,
-          2
-        );
+      session = await refreshFacebookSession(
+        jar,
+        globalOptions,
+        DEFAULT_SESSION_ATTEMPTS
+      );
     } catch (error) {
       logger(
         `AUTH: Initial session check failed: ${errMsg(error)}`,
@@ -1686,7 +2105,7 @@ function loginHelper(
     }
 
     /* -------------------------------------------------------------------- */
-    /* 4. Recover expired session                                             */
+    /* 4. Recover expired session                                           */
     /* -------------------------------------------------------------------- */
 
     if (!session.userID) {
@@ -1695,17 +2114,16 @@ function loginHelper(
         "warn"
       );
 
-      session =
-        await tryAutoLoginIfNeeded(
-          session.html,
-          session.cookies,
-          globalOptions,
-          jar,
-          Boolean(
-            appStateInput ||
-            Cookie
-          )
-        );
+      session = await tryAutoLoginIfNeeded(
+        session.html,
+        session.cookies,
+        globalOptions,
+        jar,
+        Boolean(
+          appStateInput ||
+          Cookie
+        )
+      );
     }
 
     if (!session.userID) {
@@ -1715,166 +2133,123 @@ function loginHelper(
     }
 
     /* -------------------------------------------------------------------- */
-    /* 5. Checkpoint handling                                                */
+    /* 5. Final validation                                                  */
     /* -------------------------------------------------------------------- */
 
-    if (
-      session.html.includes(
-        "/checkpoint/block/?next"
-      )
-    ) {
+    const finalResponse = await withTimeout(
+      get(
+        "https://www.facebook.com/",
+        jar,
+        null,
+        globalOptions
+      ).then(saveCookies(jar)),
+      DEFAULT_REQUEST_TIMEOUT,
+      "Final Facebook session validation"
+    );
+
+    const finalHtml =
+      typeof finalResponse?.data === "string"
+        ? finalResponse.data
+        : String(finalResponse?.data ?? "");
+
+    const finalUrl = getResponseUrl(finalResponse);
+
+    const finalSession = await readFacebookSession(
+      jar,
+      finalHtml,
+      finalUrl
+    );
+
+    if (!finalSession.userID) {
       throw new Error(
-        "Facebook checkpoint detected"
+        "Final Facebook session validation failed"
       );
     }
 
-    /* -------------------------------------------------------------------- */
-    /* 6. Final session refresh                                              */
-    /* -------------------------------------------------------------------- */
-
-    let html =
-      session.html || "";
-
-    let cookies =
-      session.cookies || [];
-
-    /*
-     * One final normal request ensures that
-     * cookies and response data are synchronized.
-     */
-    try {
-      const finalResponse =
-        await get(
-          "https://www.facebook.com/",
-          jar,
-          null,
-          globalOptions
-        ).then(
-          saveCookies(jar)
-        );
-
-      const finalHtml =
-        finalResponse?.data
-          ? String(finalResponse.data)
-          : "";
-
-      if (finalHtml) {
-        html = finalHtml;
-      }
-
-      cookies =
-        await jar.getCookies(
-          "https://www.facebook.com"
-        );
-    } catch (error) {
-      logger(
-        `AUTH: Final refresh failed: ${errMsg(error)}`,
-        "warn"
+    if (finalSession.userID !== session.userID) {
+      throw new Error(
+        `Final session UID mismatch: initial=${session.userID}, final=${finalSession.userID}`
       );
     }
 
-    const htmlUID =
-      getUIDFromHTML(html);
+    session = finalSession;
 
-    const cookieUID =
-      getUIDFromCookies(cookies);
+    const html = session.html;
+    const cookies = session.cookies;
+    const userID = session.userID;
 
-    const userID =
-      isValidUID(htmlUID)
-        ? htmlUID
-        : isValidUID(cookieUID)
-          ? cookieUID
-          : session.userID;
-
-    if (!isValidUID(userID)) {
+    if (!userID) {
       throw new Error(
         "Login validation failed - no valid userID"
       );
     }
 
     /* -------------------------------------------------------------------- */
-    /* 7. Region / MQTT information                                         */
+    /* 6. Analyze Facebook response                                         */
     /* -------------------------------------------------------------------- */
 
-    let mqttEndpoint:
-      string | undefined;
+    const pageAnalysis = analyzeFacebookPage(
+      html,
+      session.responseUrl || ""
+    );
 
-    let region = "PRN";
-    let fb_dtsg:
-      string | undefined;
-
-    let irisSeqID:
-      Loose;
-
-    try {
-      const endpointMatch =
-        html.match(
-          /"endpoint":"([^"]+)"/
-        ) ||
-        html.match(
-          /endpoint\\":\\"([^\\"]+)\\"/
-        );
-
-      if (endpointMatch?.[1]) {
-        mqttEndpoint =
-          endpointMatch[1]
-            .replace(
-              /\\\//g,
-              "/"
-            );
-      }
-
-      region =
-        parseRegion(html);
-
-      const regionInfo =
-        REGION_MAP.get(region);
-
-      if (regionInfo) {
-        logger(
-          `REGION: ${region} (${regionInfo.name})`,
-          "info"
-        );
-      } else {
-        logger(
-          `REGION: ${region}`,
-          "info"
-        );
-      }
-    } catch (error) {
-      logger(
-        `REGION: Failed to parse region: ${errMsg(error)}`,
-        "warn"
+    if (pageAnalysis.isCheckpoint) {
+      throw new Error(
+        "Facebook checkpoint detected"
       );
     }
 
+    if (pageAnalysis.isLoginPage) {
+      throw new Error(
+        "Facebook returned a login page after authentication"
+      );
+    }
+
+    const mqttEndpoint =
+      pageAnalysis.mqttEndpoint || undefined;
+
+    const region =
+      pageAnalysis.region || "PRN";
+
+    const fb_dtsg =
+      pageAnalysis.fb_dtsg || undefined;
+
+    const irisSeqID =
+      pageAnalysis.irisSeqID || undefined;
+
+    const mqttClientID =
+      pageAnalysis.clientID || "";
+
+    const regionInfo = REGION_MAP.get(region);
+
+    logger(
+      regionInfo
+        ? `REGION: ${region} (${regionInfo.name})`
+        : `REGION: ${region}`,
+      "info"
+    );
+
     /* -------------------------------------------------------------------- */
-    /* 8. Facebook user information                                         */
+    /* 7. Account information                                               */
     /* -------------------------------------------------------------------- */
 
     try {
-      const userDataMatch =
-        String(html).match(
-          /\["CurrentUserInitialData",\[\],({.*?}),\d+\]/
-        );
+      const userDataMatch = html.match(
+        /\["CurrentUserInitialData",\[\],({.*?}),\d+\]/
+      );
 
       if (userDataMatch?.[1]) {
-        try {
-          const info =
-            JSON.parse(
-              userDataMatch[1]
-            );
+        const info = JSON.parse(userDataMatch[1]);
 
-          if (
-            info?.USER_ID &&
-            isValidUID(info.USER_ID)
-          ) {
-            logger(
-              `ACCOUNT: ${info.NAME || "Unknown"} (${info.USER_ID})`,
-              "info"
-            );
-          }
-        } catch {
+        if (
+          normalizeUID(info?.USER_ID) &&
+          String(info.USER_ID) === userID
+        ) {
+          logger(
+            `ACCOUNT: ${info.NAME || "Unknown"} (${userID})`,
+            "info"
+          );
+        } else {
           logger(
             `ACCOUNT: UID=${userID}`,
             "info"
@@ -1894,58 +2269,30 @@ function loginHelper(
     }
 
     /* -------------------------------------------------------------------- */
-    /* 9. DTSG                                                               */
+    /* 8. Save valid session                                                 */
     /* -------------------------------------------------------------------- */
 
-    try {
-      const tokenMatch =
-        html.match(
-          /DTSGInitialData.*?token":"(.*?)"/
-        );
-
-      if (tokenMatch?.[1]) {
-        fb_dtsg =
-          tokenMatch[1];
-      }
-    } catch {
-      fb_dtsg = undefined;
-    }
+    await backupAppStateSQL(
+      jar,
+      userID
+    );
 
     /* -------------------------------------------------------------------- */
-    /* 10. Save valid session                                                */
-    /* -------------------------------------------------------------------- */
-
-    try {
-      await backupAppStateSQL(
-        jar,
-        userID
-      );
-    } catch {
-      /*
-       * backupAppStateSQL is already
-       * best-effort, so ignore here.
-       */
-    }
-
-    /* -------------------------------------------------------------------- */
-    /* 11. Database connection                                               */
+    /* 9. Database connection                                                */
     /* -------------------------------------------------------------------- */
 
     Promise.resolve()
       .then(async () => {
         if (
           models?.sequelize &&
-          typeof models.sequelize
-            .authenticate === "function"
+          typeof models.sequelize.authenticate === "function"
         ) {
-          await models.sequelize
-            .authenticate();
+          await models.sequelize.authenticate();
         }
 
         if (
           models &&
-          typeof models.syncAll ===
-            "function"
+          typeof models.syncAll === "function"
         ) {
           await models.syncAll();
         }
@@ -1958,128 +2305,161 @@ function loginHelper(
       });
 
     /* -------------------------------------------------------------------- */
-    /* 12. FCA state                                                         */
+    /* 10. FCA state                                                        */
     /* -------------------------------------------------------------------- */
 
-    const emitter =
-      new EventEmitter();
+    const emitter = new EventEmitter();
 
-    const ctxMain =
-      createFcaState({
-        userID,
-        jar,
-        globalOptions,
-        lastSeqId: irisSeqID,
-        mqttEndpoint,
-        region,
-        fb_dtsg,
-        clientID:
-          (
-            (
-              Math.random() *
-              2147483648
-            ) | 0
-          ).toString(16),
-        clientId:
-          getFrom(
-            html,
-            '["MqttWebDeviceID",[],{"clientID":"',
-            '"'
-          ) || "",
-        emitter,
-        bypassAutomation:
-          async (
-            response: Loose,
-            targetJar: Loose
-          ) => {
-            const ctx =
-              createLoginContext(
-                globalOptions
-              );
+    const ctxMain = createFcaState({
+      userID,
+      jar,
+      globalOptions,
+      lastSeqId: irisSeqID,
+      mqttEndpoint,
+      region,
+      fb_dtsg,
 
-            return ctx.bypassAutomation(
-              response,
-              targetJar
-            );
-          }
-      });
+      clientID: (
+        (
+          Math.random() * 2147483648
+        ) | 0
+      ).toString(16),
 
+      clientId: mqttClientID,
+
+      emitter,
+
+      bypassAutomation: async (
+        response: Loose,
+        targetJar: Loose
+      ) => {
+        const ctx = createLoginContext(
+          globalOptions
+        );
+
+        return ctx.bypassAutomation(
+          response,
+          targetJar
+        );
+      }
+    });
     /* -------------------------------------------------------------------- */
-    /* 13. Automatic login callback                                         */
-    /* -------------------------------------------------------------------- */
+/* 11. Automatic login callback                                         */
+/* -------------------------------------------------------------------- */
 
-    ctxMain.performAutoLogin =
-      async () => {
-        try {
-          const username =
-            config.credentials?.email ||
-            email;
+    ctxMain.performAutoLogin = async () => {
+      try {
+        const username =
+          config.credentials?.email ||
+          email;
 
-          const secret =
-            config.credentials?.password ||
-            password;
+        const secret =
+          config.credentials?.password ||
+          password;
 
-          const twoFactor =
-            config.credentials?.twofactor ||
-            null;
+        const twoFactor =
+          config.credentials?.twofactor ||
+          null;
 
-          if (
-            !username ||
-            !secret
-          ) {
-            return false;
-          }
-
-          const recovered =
-            await performApiLogin(
-              jar,
-              String(username),
-              String(secret),
-              twoFactor
-                ? String(twoFactor)
-                : null,
-              globalOptions
-            );
-
-          return Boolean(
-            recovered.userID
-          );
-        } catch (error) {
-          logger(
-            `AUTH: Automatic re-login failed: ${errMsg(error)}`,
-            "warn"
-          );
-
+        if (!username || !secret) {
           return false;
         }
-      };
 
-    /* -------------------------------------------------------------------- */
-    /* 14. API facade                                                        */
-    /* -------------------------------------------------------------------- */
+        const recovered = await performApiLogin(
+          jar,
+          String(username),
+          String(secret),
+          twoFactor ? String(twoFactor) : null,
+          globalOptions
+        );
 
-    const api =
-      createApiFacade({
-        globalOptions,
-        jar,
-        userID,
-        emitter,
-        setOptions,
-        getAppState,
-        cookieHeaderFromJar,
-        getLatestBackup
-      }) as Loose;
+        if (!recovered.userID) {
+          return false;
+        }
 
-    const defaultFuncs =
-      makeDefaults(
-        html,
-        userID,
-        ctxMain
-      );
+        /*
+         * Do not leave the FCA context pointing at
+         * the old account/session after re-login.
+         */
+        if (recovered.userID !== ctxMain.userID) {
+          throw new Error(
+            `Re-login UID mismatch: old=${ctxMain.userID}, new=${recovered.userID}`
+          );
+        }
 
-    /* -------------------------------------------------------------------- */
-    /* 15. Realtime database updates                                         */
-    /* -------------------------------------------------------------------- */
+        ctxMain.userID = recovered.userID;
+        ctxMain.jar = jar;
+
+        if (recovered.responseUrl) {
+          ctxMain.lastResponseUrl =
+            recovered.responseUrl;
+        }
+
+        if (recovered.html) {
+          const analysis = analyzeFacebookPage(
+            recovered.html,
+            recovered.responseUrl || ""
+          );
+
+          if (analysis.fb_dtsg) {
+            ctxMain.fb_dtsg = analysis.fb_dtsg;
+          }
+
+          if (analysis.mqttEndpoint) {
+            ctxMain.mqttEndpoint =
+              analysis.mqttEndpoint;
+          }
+
+          if (analysis.region) {
+            ctxMain.region = analysis.region;
+          }
+
+          if (analysis.irisSeqID) {
+            ctxMain.lastSeqId =
+              analysis.irisSeqID;
+          }
+        }
+
+        await backupAppStateSQL(
+          jar,
+          recovered.userID
+        );
+
+        return true;
+      } catch (error) {
+        logger(
+          `AUTH: Automatic re-login failed: ${errMsg(error)}`,
+          "warn"
+        );
+
+        return false;
+      }
+    };
+
+/* -------------------------------------------------------------------- */
+/* 12. API facade                                                        */
+/* -------------------------------------------------------------------- */
+
+    const api = createApiFacade({
+      globalOptions,
+      jar,
+      userID,
+      emitter,
+      setOptions,
+      getAppState,
+      cookieHeaderFromJar,
+      getLatestBackup
+    }) as Loose;
+
+    const defaultFuncs = makeDefaults(
+      html,
+      userID,
+      ctxMain
+    );
+
+/* -------------------------------------------------------------------- */
+/* 13. Realtime database updates                                         */
+/* -------------------------------------------------------------------- */
 
     try {
       attachThreadUpdater(
@@ -2108,23 +2488,19 @@ function loginHelper(
       );
     }
 
-    /* -------------------------------------------------------------------- */
-    /* 16. Remote control                                                    */
-    /* -------------------------------------------------------------------- */
+/* -------------------------------------------------------------------- */
+/* 14. Remote control                                                    */
+/* -------------------------------------------------------------------- */
 
-    let remote:
-      Loose = null;
+    let remote: Loose = null;
 
     try {
-      if (
-        config?.remoteControl?.enabled
-      ) {
-        remote =
-          createRemoteClient(
-            api,
-            ctxMain,
-            config.remoteControl
-          );
+      if (config?.remoteControl?.enabled) {
+        remote = createRemoteClient(
+          api,
+          ctxMain,
+          config.remoteControl
+        );
       }
     } catch (error) {
       logger(
@@ -2137,17 +2513,16 @@ function loginHelper(
       api.remote = remote;
     }
 
-    /* -------------------------------------------------------------------- */
-    /* 17. Legacy FCA API                                                    */
-    /* -------------------------------------------------------------------- */
+/* -------------------------------------------------------------------- */
+/* 15. Legacy FCA API                                                    */
+/* -------------------------------------------------------------------- */
 
-    const legacyResult =
-      attachLegacyApiSurface(
-        api,
-        defaultFuncs,
-        ctxMain,
-        logger
-      );
+    const legacyResult = attachLegacyApiSurface(
+      api,
+      defaultFuncs,
+      ctxMain,
+      logger
+    );
 
     const {
       loaded,
@@ -2157,29 +2532,24 @@ function loginHelper(
 
     try {
       if (
-        typeof ui.runMethodLoadProgress ===
-        "function"
+        typeof ui.runMethodLoadProgress === "function"
       ) {
-        await ui.runMethodLoadProgress(
-          loaded
-        );
+        await ui.runMethodLoadProgress(loaded);
       }
     } catch {
       // UI progress is optional.
     }
 
-    /* -------------------------------------------------------------------- */
-    /* 18. Client facade                                                     */
-    /* -------------------------------------------------------------------- */
+/* -------------------------------------------------------------------- */
+/* 16. Client facade                                                     */
+/* -------------------------------------------------------------------- */
 
-    const client =
-      attachClientFacade(
-        api,
-        namespaces
-      );
+    const client = attachClientFacade(
+      api,
+      namespaces
+    );
 
-    ctxMain.client =
-      client;
+    ctxMain.client = client;
 
     logger(
       `READY: Loaded ${loaded} API methods${
@@ -2190,9 +2560,9 @@ function loginHelper(
       "success"
     );
 
-    /* -------------------------------------------------------------------- */
-    /* 19. MQTT compatibility                                                */
-    /* -------------------------------------------------------------------- */
+/* -------------------------------------------------------------------- */
+/* 17. MQTT compatibility                                                */
+/* -------------------------------------------------------------------- */
 
     try {
       ctxMain._fbDtsgRefreshInterval =
@@ -2200,8 +2570,8 @@ function loginHelper(
           api,
           {
             logger,
-            refreshIntervalMs:
-              86400000
+            refreshIntervalMs: 86400000,
+            context: ctxMain
           }
         );
     } catch (error) {
@@ -2211,22 +2581,20 @@ function loginHelper(
       );
     }
 
-    /* -------------------------------------------------------------------- */
-    /* 20. Login success                                                      */
-    /* -------------------------------------------------------------------- */
+/* -------------------------------------------------------------------- */
+/* 18. Login success                                                     */
+/* -------------------------------------------------------------------- */
 
     try {
       if (
-        typeof ui.persistLoginSuccess ===
-        "function"
+        typeof ui.persistLoginSuccess === "function"
       ) {
         ui.persistLoginSuccess(
           loginFlow.spinner
         );
       } else if (
         loginFlow.spinner &&
-        typeof loginFlow.spinner.succeed ===
-          "function"
+        typeof loginFlow.spinner.succeed === "function"
       ) {
         loginFlow.spinner.succeed(
           "fca: Login successful!"
@@ -2236,8 +2604,7 @@ function loginHelper(
       // Ignore UI errors.
     }
 
-    loginFlow.spinner =
-      null;
+    loginFlow.spinner = null;
 
     logger(
       `AUTH: Login successful! UID=${userID}`,
@@ -2247,28 +2614,26 @@ function loginHelper(
     return api;
   };
 
+/* -------------------------------------------------------------------------- */
+/* Login execution                                                            */
+/* -------------------------------------------------------------------------- */
+
   (async () => {
     try {
-      const api =
-        await run();
+      const api = await run();
 
-      finish(
-        null,
-        api
-      );
+      finish(null, api);
     } catch (error) {
       try {
         if (
-          typeof ui.persistLoginFail ===
-          "function"
+          typeof ui.persistLoginFail === "function"
         ) {
           ui.persistLoginFail(
             loginFlow.spinner
           );
         } else if (
           loginFlow.spinner &&
-          typeof loginFlow.spinner.fail ===
-            "function"
+          typeof loginFlow.spinner.fail === "function"
         ) {
           loginFlow.spinner.fail(
             `fca: Login failed - ${errMsg(error)}`
@@ -2278,8 +2643,7 @@ function loginHelper(
         // Ignore UI errors.
       }
 
-      loginFlow.spinner =
-        null;
+      loginFlow.spinner = null;
 
       logger(
         `AUTH: Login failed - ${errMsg(error)}`,
@@ -2295,17 +2659,16 @@ function loginHelper(
 /* Exports                                                                    */
 /* -------------------------------------------------------------------------- */
 
-const exported =
-  Object.assign(
+const exported = Object.assign(
+  loginHelper,
+  {
     loginHelper,
-    {
-      loginHelper,
-      tokensViaAPI,
-      loginViaAPI,
-      tokens,
-      normalizeCookieHeaderString,
-      setJarFromPairs
-    }
-  );
+    tokensViaAPI,
+    loginViaAPI,
+    tokens,
+    normalizeCookieHeaderString,
+    setJarFromPairs
+  }
+);
 
 export default exported;
