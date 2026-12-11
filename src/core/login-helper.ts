@@ -1,3 +1,4 @@
+
 import type { FcaOptions } from "./state";
 import legacyImpl from "./login-helper.impl";
 
@@ -20,14 +21,21 @@ interface TokensApiResponse {
 interface LoginApi {
   getCurrentUserID?: () => string;
   getCookies?: () => string;
-  [key: string]: Loose;
+  [key: string]: unknown;
 }
 
-type LoginHelperCallback = (error: Error | null, api?: LoginApi) => void;
+type LoginHelperCallback = (
+  error: Error | null,
+  api?: LoginApi
+) => void;
 
 type LegacyLoginHelper = ((
   appState: Loose,
-  cookieInput: string | string[] | Record<string, string> | undefined,
+  cookieInput:
+    | string
+    | string[]
+    | Record<string, string>
+    | undefined,
   email: string | undefined,
   password: string | undefined,
   globalOptions: FcaOptions,
@@ -35,18 +43,24 @@ type LegacyLoginHelper = ((
 ) => void) & {
   loginHelper: (
     appState: Loose,
-    cookieInput: string | string[] | Record<string, string> | undefined,
+    cookieInput:
+      | string
+      | string[]
+      | Record<string, string>
+      | undefined,
     email: string | undefined,
     password: string | undefined,
     globalOptions: FcaOptions,
     callback: LoginHelperCallback
   ) => void;
+
   tokensViaAPI: (
     email: string,
     password: string,
     twoFactor?: string | null,
     apiBaseUrl?: string | null
   ) => Promise<TokensApiResponse>;
+
   loginViaAPI: (
     email: string,
     password: string,
@@ -54,23 +68,36 @@ type LegacyLoginHelper = ((
     apiBaseUrl?: string | null,
     apiKey?: string | null
   ) => Promise<TokensApiResponse>;
+
   tokens: (
     email: string,
     password: string,
     twoFactor?: string | null
   ) => Promise<TokensApiResponse>;
-  normalizeCookieHeaderString: (cookieHeader: string) => string[];
+
+  normalizeCookieHeaderString: (
+    cookieHeader: string
+  ) => string[];
+
   setJarFromPairs: (
     jar: {
-      setCookieSync?: (cookie: string, url: string) => void;
-      setCookie?: (cookie: string, url: string, cb?: (err?: Error | null) => void) => void;
+      setCookieSync?: (
+        cookie: string,
+        url: string
+      ) => void;
+
+      setCookie?: (
+        cookie: string,
+        url: string,
+        cb?: (err?: Error | null) => void
+      ) => void;
     },
     pairs: string[],
     domain: string
   ) => void;
 };
 
-const legacy = legacyImpl as unknown as LegacyLoginHelper;
+const legacy =
+  legacyImpl as unknown as LegacyLoginHelper;
 
 export = legacy;
-
