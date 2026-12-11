@@ -1,3 +1,4 @@
+
 export interface FcaOptions {
   logLevel?: "silly" | "info" | "warn" | "error" | "silent";
   listenEvents?: boolean;
@@ -36,7 +37,9 @@ export interface FcaContext {
   wsReqNumber?: number;
   wsTaskNumber?: number;
   tasks?: Map<string | number, Loose>;
-  _emitter?: { emit: (event: string, payload?: Loose) => void };
+  _emitter?: {
+    emit: (event: string, payload?: Loose) => void;
+  };
   [key: string]: Loose;
 }
 
@@ -51,11 +54,14 @@ export const createDefaultContext = (): FcaContext => ({
     selfListen: false,
     updatePresence: false,
     forceLogin: false,
-    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_10_2) AppleWebKit/600.3.18 (KHTML, like Gecko) Version/8.0.3 Safari/600.3.18"
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_10_2) AppleWebKit/600.3.18 (KHTML, like Gecko) Version/8.0.3 Safari/600.3.18"
   }
 });
 
-export function createStateStore<T extends Record<string, Loose>>(initialState: T): T & {
+export function createStateStore<T extends Record<string, Loose>>(
+  initialState: T
+): T & {
   __set: (key: string, value: Loose) => Loose;
   __merge: (partial: Record<string, Loose>) => T;
   __snapshot: () => T;
@@ -93,22 +99,28 @@ export function createStateStore<T extends Record<string, Loose>>(initialState: 
     configurable: false,
     writable: false,
     value: function snapshotState() {
-      return { ...(state as Record<string, Loose>) } as T;
+      return {
+        ...(state as Record<string, Loose>)
+      } as T;
     }
   });
 
   return state;
 }
 
-export function createFcaState(input: Record<string, Loose>): FcaContext {
+export function createFcaState(
+  input: Record<string, Loose>
+): FcaContext {
   const base = createDefaultContext();
+
   const state = createStateStore({
     ...base,
     userID: input.userID as string,
     fbid: (input.userID as string) || base.fbid,
     jar: input.jar,
     globalOptions: input.globalOptions as FcaOptions,
-    options: (input.globalOptions as FcaOptions) || base.options,
+    options:
+      (input.globalOptions as FcaOptions) || base.options,
     loggedIn: true,
     access_token: (input.access_token as string) || "NONE",
     mqttClient: null,
@@ -127,9 +139,13 @@ export function createFcaState(input: Record<string, Loose>): FcaContext {
   }) as Loose as FcaContext;
 
   state.options = state.globalOptions || state.options;
+
   if (typeof input.bypassAutomation === "function") {
-    state.bypassAutomation = (input.bypassAutomation as Function).bind(state);
+    state.bypassAutomation = (
+      input.bypassAutomation as Function
+    ).bind(state);
   }
+
   return state;
 }
 
@@ -137,16 +153,24 @@ export function createApiFacade(params: {
   globalOptions: FcaOptions;
   jar: Loose;
   userID: string;
+  getUserID?: () => string;
   emitter: Loose;
-  setOptions: (globalOptions: FcaOptions, options: Record<string, Loose>) => void;
+  setOptions: (
+    globalOptions: FcaOptions,
+    options: Record<string, Loose>
+  ) => void;
   getAppState: (jar: Loose) => Loose;
   cookieHeaderFromJar: (jar: Loose) => string;
-  getLatestBackup: (uid: string, type: string) => Promise<string | null>;
+  getLatestBackup: (
+    uid: string,
+    type: string
+  ) => Promise<string | null>;
 }) {
   const {
     globalOptions,
     jar,
     userID,
+    getUserID,
     emitter,
     setOptions,
     getAppState,
@@ -154,21 +178,40 @@ export function createApiFacade(params: {
     getLatestBackup
   } = params;
 
+  const resolveUserID = (uid?: string): string => {
+    return uid || getUserID?.() || userID;
+  };
+
   return {
     setOptions: setOptions.bind(null, globalOptions),
+
     getCookies: function () {
       return cookieHeaderFromJar(jar);
     },
+
     getAppState: function () {
       return getAppState(jar);
     },
-    getLatestAppStateFromDB: async function (uid = userID) {
-      const data = await getLatestBackup(uid, "appstate");
+
+    getLatestAppStateFromDB: async function (uid?: string) {
+      const targetUID = resolveUserID(uid);
+      const data = await getLatestBackup(
+        targetUID,
+        "appstate"
+      );
+
       return data ? JSON.parse(data) : null;
     },
-    getLatestCookieFromDB: async function (uid = userID) {
-      return await getLatestBackup(uid, "cookie");
+
+    getLatestCookieFromDB: async function (uid?: string) {
+      const targetUID = resolveUserID(uid);
+
+      return await getLatestBackup(
+        targetUID,
+        "cookie"
+      );
     },
+
     on: emitter.on.bind(emitter),
     once: emitter.once.bind(emitter),
     off: emitter.removeListener.bind(emitter),
@@ -183,40 +226,69 @@ export function attachThreadUpdater(
 ): boolean {
   try {
     const Thread = models && models.Thread;
-    if (!Thread) return false;
+
+    if (!Thread) {
+      return false;
+    }
 
     ctx._updateThreadFromMessage = async (msg: Loose) => {
       try {
-        if (!msg || !msg.threadID) return;
+        if (!msg || !msg.threadID) {
+          return;
+        }
+
         const id = String(msg.threadID);
         let affected = 0;
+
         try {
-          const res = await Thread.increment("messageCount", {
-            by: 1,
-            where: { threadID: id }
-          });
-          if (Array.isArray(res) && typeof res[0] === "number") {
+          const res = await Thread.increment(
+            "messageCount",
+            {
+              by: 1,
+              where: {
+                threadID: id
+              }
+            }
+          );
+
+          if (
+            Array.isArray(res) &&
+            typeof res[0] === "number"
+          ) {
             affected = res[0];
           }
-        } catch { }
+        } catch {
+          // Fall back to creating the thread.
+        }
+
         if (!affected) {
           try {
             await Thread.create({
               threadID: id,
               messageCount: 1,
-              data: { threadID: id }
+              data: {
+                threadID: id
+              }
             });
-          } catch { }
+          } catch {
+            // Thread creation failure is non-fatal.
+          }
         }
       } catch (e: Loose) {
-        const msgText = e && e.message ? e.message : String(e);
-        logger(`updateThreadFromMessage error: ${msgText}`, "warn");
+        const msgText =
+          e && e.message
+            ? e.message
+            : String(e);
+
+        logger(
+          `updateThreadFromMessage error: ${msgText}`,
+          "warn"
+        );
       }
     };
+
     return true;
   } catch {
     return false;
   }
 }
-
-
