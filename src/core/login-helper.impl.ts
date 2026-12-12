@@ -43,7 +43,9 @@ const authCore = createAuthCore({
 
 const REGION_MAP = authCore.REGION_MAP;
 
-type Loose = Record<string, any>;
+// This module intentionally uses Loose for legacy FCA values that may be
+// primitives, null, functions or plain objects across the compatibility API.
+type Loose = any;
 
 interface SessionState {
   html: string;
@@ -1004,7 +1006,7 @@ async function refreshFacebookSession(
         ).then(saveCookies(targetJar)),
         DEFAULT_REQUEST_TIMEOUT,
         "Facebook session request"
-      );
+      ) as Loose;
 
       lastHtml =
         typeof response?.data === "string"
@@ -2262,7 +2264,7 @@ function loginHelper(
       ).then(saveCookies(jar)),
       DEFAULT_REQUEST_TIMEOUT,
       "Final Facebook session validation"
-    );
+    ) as Loose;
 
     const finalHtml =
       typeof finalResponse?.data === "string"
