@@ -1684,7 +1684,7 @@ async function performApiLogin(
     "info"
   );
 
-  const response = await tokens(
+  const response: Loose = await tokens(
     email,
     password,
     twoFactor
