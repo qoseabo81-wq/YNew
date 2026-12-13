@@ -16234,6 +16234,11 @@ var init_package = __esm({
       publishConfig: {
         access: "public",
         registry: "https://registry.npmjs.org/"
+      },
+      allowScripts: {
+        "esbuild@0.27.7": true,
+        "esbuild@0.28.2": true,
+        "sqlite3@6.0.1": true
       }
     };
   }
