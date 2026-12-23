@@ -20,6 +20,7 @@ export function buildFacebookMqttUrl(
       const trusted =
         candidate.protocol === "wss:" &&
         candidate.hostname === TRUSTED_MQTT_HOST &&
+        candidate.pathname === "/chat" &&
         (candidate.port === "" || candidate.port === "443") &&
         !candidate.username &&
         !candidate.password &&
