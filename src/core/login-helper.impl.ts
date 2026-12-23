@@ -268,6 +268,7 @@ function extractMqttEndpointFromHTML(
       if (
         parsed.protocol === "wss:" &&
         parsed.hostname === "edge-chat.facebook.com" &&
+        parsed.pathname === "/chat" &&
         (parsed.port === "" || parsed.port === "443") &&
         !parsed.username &&
         !parsed.password &&
