@@ -187,6 +187,14 @@ export function createSchedulerDomain(deps: SchedulerDomainDeps): SchedulerDomai
 
   const cleanupInterval = setIntervalFn(cleanup, 5 * 60 * 1000);
 
+  // The scheduler's housekeeping must not keep short-lived Node processes
+  // alive when no messages are scheduled. It still runs normally while the
+  // application has other active work on the event loop.
+  const cleanupTimer = cleanupInterval as ReturnType<typeof setInterval> & {
+    unref?: () => void;
+  };
+  cleanupTimer.unref?.();
+
   function destroy() {
     clearIntervalFn(cleanupInterval);
     const count = cancelAllScheduledMessages();
