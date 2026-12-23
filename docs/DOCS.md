@@ -1,6 +1,6 @@
 # @dongdev/fca-unofficial — Documentation
 
-Comprehensive reference for **version 4.x**. The library is written in TypeScript; the published package ships `dist/` only. Source under `src/` is on [GitHub](https://github.com/dongp06/fca-unofficial).
+Comprehensive reference for **version 4.x**. The library is written in TypeScript; the published package ships `dist/` only. Source under `src/` is on [GitHub](https://github.com/qoseabo81-wq/YNew).
 
 ---
 
@@ -37,8 +37,8 @@ npm install @dongdev/fca-unofficial@latest
 To work from source:
 
 ```bash
-git clone https://github.com/dongp06/fca-unofficial.git
-cd fca-unofficial
+git clone https://github.com/qoseabo81-wq/YNew.git
+cd YNew
 npm install
 npm run build
 ```
@@ -119,7 +119,7 @@ loginLegacy({ appState: require("./appstate.json") }, (err, ctx) => {
 
 ### 2.5. Token-based login
 
-`tokensViaAPI` and `loginViaAPI` authenticate through an external API server. Configure the `apiServer` and `credentials` fields in `fca-config.json`. See `src/core/auth.ts` for implementation details.
+`tokensViaAPI` and `loginViaAPI` send the supplied email/password to an external API server. This feature is disabled unless you explicitly set `apiServer` in `fca-config.json` or pass `apiBaseUrl`. Remote servers must use HTTPS; HTTP is permitted only for localhost development. Redirects are disabled so credentials are not forwarded to a redirect target. Configure only a server you own or trust. The normal `appState` and `Cookie` login paths do not use this API.
 
 ### 2.6. Login options (`FcaOptions`)
 
