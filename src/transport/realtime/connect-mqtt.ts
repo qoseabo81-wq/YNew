@@ -3,6 +3,8 @@
  * Connects to edge-chat.facebook.com, subscribes to topics, parses deltas and typing/presence.
  */
 import formatMod from "../../utils/format";
+import { buildFacebookMqttUrl } from "./mqtt-endpoint";
+import { shouldEmitPresence, shouldEmitTyping } from "../../domains/realtime/event-filters";
 
 const { formatID } = formatMod;
 
@@ -92,10 +94,12 @@ function createListenMqtt(deps: Loose) {
     };
 
     const cookies = api.getCookies();
-    let host;
-    if (ctx.mqttEndpoint) host = `${ctx.mqttEndpoint}&sid=${sessionID}&cid=${ctx.clientId}`;
-    else if (ctx.region) host = `wss://edge-chat.facebook.com/chat?region=${ctx.region.toLowerCase()}&sid=${sessionID}&cid=${ctx.clientId}`;
-    else host = `wss://edge-chat.facebook.com/chat?sid=${sessionID}&cid=${ctx.clientId}`;
+    const host = buildFacebookMqttUrl(
+      ctx.mqttEndpoint,
+      ctx.region,
+      sessionID,
+      ctx.clientId
+    );
 
     const options: Loose = {
       clientId: "mqttwsclient",
@@ -267,7 +271,6 @@ function createListenMqtt(deps: Loose) {
 
     mqttClient.on("message", function (topic: string, message: Loose) {
       if (ctx._ending || ctx.mqttClient !== mqttClient) return;
-      console.log("🔥 [MQTT TOPIC]", topic);
       try {
         let jsonMessage = Buffer.isBuffer(message) ? Buffer.from(message).toString() : message;
         try {
@@ -291,7 +294,7 @@ function createListenMqtt(deps: Loose) {
           for (const dlt of (jsonMessage.deltas || [])) {
             parseDelta(defaultFuncs, api, ctx, globalCallback, { delta: dlt });
           }
-        } else if (topic === "/thread_typing" || topic === "/orca_typing_notifications") {
+        } else if ((topic === "/thread_typing" || topic === "/orca_typing_notifications") && shouldEmitTyping(ctx.globalOptions)) {
           const typ = {
             type: "typ",
             isTyping: !!jsonMessage.state,
@@ -300,7 +303,7 @@ function createListenMqtt(deps: Loose) {
           };
           globalCallback(null, typ);
         } else if (topic === "/orca_presence") {
-          if (!ctx.globalOptions.updatePresence) {
+          if (shouldEmitPresence(ctx.globalOptions)) {
             for (const data of (jsonMessage.list || [])) {
               const presence = { type: "presence", userID: String(data.u), timestamp: data.l * 1000, statuses: data.p };
               globalCallback(null, presence);

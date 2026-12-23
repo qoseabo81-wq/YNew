@@ -266,11 +266,15 @@ function extractMqttEndpointFromHTML(
       const parsed = new URL(endpoint);
 
       if (
-        parsed.protocol === "wss:" ||
-        parsed.protocol === "ws:" ||
-        parsed.protocol === "https:"
+        parsed.protocol === "wss:" &&
+        parsed.hostname === "edge-chat.facebook.com" &&
+        parsed.pathname === "/chat" &&
+        (parsed.port === "" || parsed.port === "443") &&
+        !parsed.username &&
+        !parsed.password &&
+        !parsed.hash
       ) {
-        return endpoint;
+        return parsed.toString();
       }
     } catch {
       // Ignore malformed endpoint values.

@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- Removed library-installed process-wide exception handlers so application errors are not silently swallowed.
+- Disabled the external token API host by default; configured remote API endpoints must use HTTPS and redirects are disabled.
+- Restricted MQTT cookie handshakes to the official `wss://edge-chat.facebook.com` host.
+- Removed debug output that printed private Messenger message bodies and identifiers.
+
+### Fixed
+- Preserve `selfListen=false` filtering when the session identity is available as `fbid`.
+- Run the TypeScript regression suites as part of `npm test`.
+
 ---
 
 ## [4.0.2] - 2026-04-11

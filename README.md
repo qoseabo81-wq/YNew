@@ -32,7 +32,7 @@ If you clone the repository and want to work with the source directly:
 
 ```bash
 git clone https://github.com/qoseabo81-wq/YNew.git
-cd fca-unofficial
+cd YNew
 npm install
 npm run build
 ```
@@ -134,7 +134,7 @@ The library supports multiple credential strategies. Pass **one** of the followi
 | `Cookie`       | A raw cookie header string, e.g. `"c_user=...; xs=...; ..."`.                                              |
 | `email` + `password` | Web login credentials. Prone to checkpoints and CAPTCHAs; **not recommended** for long-running bots.  |
 
-You can also use `loginViaAPI` / `tokensViaAPI` for token-based authentication through an external API server (see `fca-config.json` → `apiServer`).
+You can also use `loginViaAPI` / `tokensViaAPI` through an external API server. This is **disabled by default**: set `apiServer` explicitly in `fca-config.json` or pass an HTTPS `apiBaseUrl`. The library sends the supplied email/password to that server, refuses non-HTTPS remote URLs, and does not follow redirects. Only configure a server you trust.
 
 ---
 

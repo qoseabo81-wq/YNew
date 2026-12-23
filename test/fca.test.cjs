@@ -4,6 +4,11 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 
+const processListenerBaseline = {
+  uncaughtException: process.listenerCount("uncaughtException"),
+  unhandledRejection: process.listenerCount("unhandledRejection")
+};
+
 const fca = require("../dist/index.js");
 
 const tests = [];
@@ -371,6 +376,85 @@ test("dist/cjs.cjs default export is callable login (Mirai / classic require)", 
   assert.strictEqual(typeof login, "function");
   assert.strictEqual(typeof login.login, "function");
   assert.strictEqual(typeof login.createMessengerBot, "function");
+});
+
+test("import does not install process-wide exception handlers", () => {
+  assert.strictEqual(
+    process.listenerCount("uncaughtException"),
+    processListenerBaseline.uncaughtException
+  );
+  assert.strictEqual(
+    process.listenerCount("unhandledRejection"),
+    processListenerBaseline.unhandledRejection
+  );
+});
+
+test("token API server is empty unless explicitly configured", () => {
+  assert.strictEqual(fca.resolveConfig({}).apiServer, "");
+});
+
+test("token API login does not send credentials without an explicit server", async () => {
+  let requestCount = 0;
+  const authCore = fca.createAuthCore({
+    axiosBase: async () => {
+      requestCount += 1;
+      return { status: 200, data: { uid: "123" } };
+    }
+  });
+
+  const result = await authCore.loginViaAPI("person@example.com", "secret");
+  assert.strictEqual(result.ok, false);
+  assert.match(result.message, /disabled/i);
+  assert.strictEqual(requestCount, 0);
+});
+
+test("token API login rejects insecure non-local servers before sending credentials", async () => {
+  let requestCount = 0;
+  const authCore = fca.createAuthCore({
+    config: { apiServer: "http://auth.example.test" },
+    axiosBase: async () => {
+      requestCount += 1;
+      return { status: 200, data: { uid: "123" } };
+    }
+  });
+
+  const result = await authCore.loginViaAPI("person@example.com", "secret");
+  assert.strictEqual(result.ok, false);
+  assert.match(result.message, /HTTPS/i);
+  assert.strictEqual(requestCount, 0);
+});
+
+test("explicit HTTPS token API disables redirects and normalizes two-factor codes", async () => {
+  let requestConfig;
+  const authCore = fca.createAuthCore({
+    axiosBase: async (config) => {
+      requestConfig = config;
+      return {
+        status: 200,
+        data: {
+          uid: "123456789",
+          cookie: "c_user=123456789; xs=session"
+        }
+      };
+    }
+  });
+
+  const result = await authCore.loginViaAPI(
+    "person@example.com",
+    "secret",
+    "ABC 123",
+    "https://auth.example.test"
+  );
+
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(requestConfig.url, "https://auth.example.test/api/v1/facebook/login_ios");
+  assert.strictEqual(requestConfig.maxRedirects, 0);
+  assert.strictEqual(requestConfig.data.password, "secret");
+  assert.strictEqual(requestConfig.data.twoFactor, "ABC123");
+  assert.deepStrictEqual(
+    result.cookies.map((cookie) => cookie.key),
+    ["c_user", "xs"]
+  );
 });
 
 test("resolveConfig honors legacy autoUpdate alias", () => {

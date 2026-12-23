@@ -155,23 +155,7 @@ function getMentionsFromDeltaMessage(m: Loose) {
 }
 
 function formatDeltaMessage(m: Loose) {
-  console.log("🔥 [FORMAT RAW THREAD KEY]", JSON.stringify({
-    actorFbId: m?.messageMetadata?.actorFbId,
-    threadKey: m?.messageMetadata?.threadKey,
-    body: m?.body,
-    messageId: m?.messageMetadata?.messageId
-  }, null, 2));
-
   var md = m.messageMetadata;
-
-  console.log("🔥 [FORMAT PARTICIPANTS]", JSON.stringify({
-    actorFbId: md?.actorFbId,
-    threadKey: md?.threadKey,
-    participants: m?.participants,
-    participantsCount: Array.isArray(m?.participants) ? m.participants.length : null,
-    body: m?.body,
-    messageId: md?.messageId
-  }, null, 2));
   var body = m.body || "";
   var mentions = getMentionsFromDeltaMessage(m);
   var args = body === "" ? [] : body.trim().split(/\s+/);

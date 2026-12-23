@@ -9,18 +9,17 @@ This project is designed to be **transparent, auditable, and secure by default**
   - The tarball on npm can be cryptographically tied back to a specific commit in this repo.
   - You (and scanners like socket.dev) can verify the artifacts were not tampered with after CI.
 - **No obfuscated core logic**:
-  - The runtime code in `module/` and `src/` is readable JavaScript.
-  - Legacy/bundled forks (such as Horizon) are kept only as reference in a separate folder and are **not** shipped in the published package.
+  - The runtime source in `src/` is readable TypeScript, and generated bundles are built from that source.
+  - Legacy or generated compatibility code is included only where needed by the package build; inspect the package `files` allowlist before publishing.
 
 ### Secrets & Credentials
 
-- The library **never phones home** or sends your credentials/AppState to any external host.
-- Any external API usage (such as your own login API) is:
-  - Explicitly configurable via `fca-config.json` (`apiServer`, `apiKey`, etc.).
-  - Performed through standard HTTP clients (`axios`), which you can inspect in `src/utils/request.js` and `module/loginHelper.js`.
-- You are responsible for:
-  - Keeping your `fca-config.json`, AppState, and API keys out of version control.
-  - Rotating credentials if you suspect compromise.
+- The normal `appState` and `Cookie` login paths do not send Facebook credentials or session cookies to a third-party authentication service.
+- Token-based `loginViaAPI` / `tokensViaAPI` is an explicit opt-in. It sends the email/password supplied by the caller to the configured `apiServer`; no external API host is configured by default.
+- Remote token API URLs must use HTTPS. HTTP is allowed only for localhost development, and redirects are disabled to prevent forwarding credentials to another host.
+- The package version checker may contact the configured npm registry to check for updates; it does not receive Facebook session cookies.
+- Review and trust every external service you configure.
+- Keep `fca-config.json`, AppState, cookies, API keys, and remote-control tokens out of version control; rotate credentials if you suspect compromise.
 
 ### Account Safety & Checkpoints
 
