@@ -17,7 +17,12 @@ const {
 } = formatMod;
 
 function emitThreadInfoEvent(ctx: Loose, globalCallback: Loose, payload: Loose) {
-  globalCallback(null, payload);
+  if (
+    payload &&
+    (payload.type !== "event" || ctx.globalOptions.listenEvents)
+  ) {
+    globalCallback(null, payload);
+  }
   if (
     payload &&
     payload.type === "event" &&
@@ -391,7 +396,7 @@ function createParseDelta(deps: Loose) {
         }
         const selfID = ctx.userID || ctx.fbid || "";
         if (
-          !ctx.globalOptions.selfListen &&
+          !ctx.globalOptions.selfListenEvent &&
           selfID &&
           formattedEvent.author != null &&
           String(formattedEvent.author) === String(selfID)
