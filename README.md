@@ -31,7 +31,7 @@ npm install @dongdev/fca-unofficial@latest
 If you clone the repository and want to work with the source directly:
 
 ```bash
-git clone https://github.com/dongp06/fca-unofficial.git
+git clone https://github.com/qoseabo81-wq/YNew.git
 cd fca-unofficial
 npm install
 npm run build
@@ -338,14 +338,14 @@ Built-in scheduling domain for deferred or periodic tasks.
 |------------------------------------------------|---------------------------------------------------------|
 | [docs/DOCS.md](./docs/DOCS.md)                | Full API reference: login, facade, MessengerBot, MQTT, caching |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Source tree layout, bootstrap flow, module design        |
-| [CHANGELOG](https://github.com/dongp06/fca-unofficial/blob/main/CHANGELOG.md) | Version history (repository only; not in the npm package) |
+| [CHANGELOG](https://github.com/qoseabo81-wq/YNew/blob/main/CHANGELOG.md) | Version history (repository only; not in the npm package) |
 | [fca-config.example.json](./fca-config.example.json) | Sample configuration file                         |
 
 ---
 
 ## Requirements
 
-- **Node.js** >= 14.0.0 (LTS recommended)
+- **Node.js** >= 22.0.0 (LTS recommended)
 - **npm** or any compatible package manager
 
 ---
@@ -359,6 +359,6 @@ This project is licensed under the **Apache License, Version 2.0**. See the [LIC
 ## Links
 
 - **npm:** [@dongdev/fca-unofficial](https://www.npmjs.com/package/@dongdev/fca-unofficial)
-- **GitHub:** [dongp06/fca-unofficial](https://github.com/dongp06/fca-unofficial)
-- **Issues:** [GitHub Issues](https://github.com/dongp06/fca-unofficial/issues)
+- **GitHub:** [qoseabo81-wq/YNew](https://github.com/qoseabo81-wq/YNew)
+- **Issues:** [GitHub Issues](https://github.com/qoseabo81-wq/YNew/issues)
 - **Author:** DongDev — [GitHub](https://github.com/dongp06)
