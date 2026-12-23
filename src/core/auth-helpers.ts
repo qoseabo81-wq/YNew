@@ -106,7 +106,8 @@ export function createAuthCore(opts: {
         };
       }
 
-      base.pathname = `${base.pathname.replace(/\\/+$/, "")}/api/v1/facebook/login_ios`;
+      const basePath = base.pathname.replace(new RegExp("/+$"), "");
+      base.pathname = `${basePath}/api/v1/facebook/login_ios`;
       endpoint = base.toString();
     } catch {
       return { ok: false, message: "apiServer must be a valid absolute URL." };
@@ -117,7 +118,7 @@ export function createAuthCore(opts: {
 
       const body: Record<string, string> = { email, password };
       if (twoFactor && typeof twoFactor === "string" && twoFactor.trim()) {
-        body.twoFactor = twoFactor.replace(/\\s+/g, "").toUpperCase();
+        body.twoFactor = twoFactor.split("").filter(character => character.trim() !== "").join("").toUpperCase();
       }
 
       const headers: Record<string, string> = {
