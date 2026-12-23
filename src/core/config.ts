@@ -61,7 +61,7 @@ export const defaultConfig: FcaConfig = {
   },
   mqtt: { enabled: true, reconnectInterval: 3600 },
   autoLogin: true,
-  apiServer: "https://minhdong.site",
+  apiServer: "",
   apiKey: "",
   credentials: { email: "", password: "", twofactor: "" },
   antiGetInfo: {
