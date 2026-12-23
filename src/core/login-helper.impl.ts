@@ -43,7 +43,9 @@ const authCore = createAuthCore({
 
 const REGION_MAP = authCore.REGION_MAP;
 
-type Loose = Record<string, any>;
+// This module intentionally uses Loose for legacy FCA values that may be
+// primitives, null, functions or plain objects across the compatibility API.
+type Loose = any;
 
 interface SessionState {
   html: string;
@@ -433,6 +435,145 @@ function setJarFromPairs(
   );
 }
 
+/**
+ * Await cookie writes across sync, Promise-based and callback-based jars.
+ * The synchronous public helper above is kept unchanged for compatibility.
+ */
+async function setCookieOnJar(
+  targetJar: Loose,
+  cookieString: string,
+  url: string
+): Promise<void> {
+  if (
+    targetJar &&
+    typeof targetJar.setCookieSync === "function"
+  ) {
+    targetJar.setCookieSync(cookieString, url);
+    return;
+  }
+
+  const setter = targetJar?.setCookie;
+
+  if (typeof setter !== "function") {
+    throw new Error("Cookie jar does not support setCookie or setCookieSync");
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+
+    const finish = (error?: unknown) => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+
+      if (error) {
+        reject(
+          error instanceof Error
+            ? error
+            : new Error(String(error))
+        );
+      } else {
+        resolve();
+      }
+    };
+
+    const callback = (error?: unknown) => finish(error);
+
+    try {
+      let result: unknown;
+
+      if (setter.length >= 4) {
+        result = setter.call(
+          targetJar,
+          cookieString,
+          url,
+          undefined,
+          callback
+        );
+      } else if (setter.length >= 3) {
+        result = setter.call(
+          targetJar,
+          cookieString,
+          url,
+          callback
+        );
+      } else {
+        result = setter.call(
+          targetJar,
+          cookieString,
+          url
+        );
+      }
+
+      if (
+        result &&
+        typeof (result as Loose).then === "function"
+      ) {
+        Promise.resolve(result).then(
+          () => finish(),
+          error => finish(error)
+        );
+      } else if (setter.length < 3) {
+        finish();
+      }
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+
+async function setJarFromPairsAsync(
+  targetJar: Loose,
+  pairs: string[],
+  domain: string
+): Promise<void> {
+  if (!isFacebookCookieDomain(domain)) {
+    throw new Error("Rejected non-Facebook cookie domain");
+  }
+
+  if (!Array.isArray(pairs)) {
+    throw new TypeError("Cookie pairs must be an array");
+  }
+
+  const normalizedDomain = domain
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, "");
+
+  const host =
+    normalizedDomain === "facebook.com"
+      ? "www.facebook.com"
+      : normalizedDomain;
+
+  const url = `https://${host}/`;
+  const expires = new Date(
+    Date.now() + 31536e6
+  ).toUTCString();
+
+  for (const rawPair of pairs) {
+    const pair = String(rawPair || "").trim();
+    const separator = pair.indexOf("=");
+
+    if (
+      separator <= 0 ||
+      !/^[a-zA-Z0-9_-]+$/.test(pair.slice(0, separator).trim())
+    ) {
+      continue;
+    }
+
+    const cookieString =
+      `${pair}; expires=${expires}; domain=${domain}; path=/;`;
+
+    await setCookieOnJar(
+      targetJar,
+      cookieString,
+      url
+    );
+  }
+}
+
 function cookieHeaderFromJar(
   targetJar: Loose
 ): string {
@@ -583,12 +724,13 @@ async function setJarCookies(
 
   if (
     !targetJar ||
-    typeof targetJar.setCookie !== "function"
+    (
+      typeof targetJar.setCookie !== "function" &&
+      typeof targetJar.setCookieSync !== "function"
+    )
   ) {
-    throw new Error("Cookie jar does not support setCookie");
+    throw new Error("Cookie jar does not support setCookie or setCookieSync");
   }
-
-  const tasks: Promise<unknown>[] = [];
 
   for (const cookie of appstate) {
     if (!cookie || typeof cookie !== "object") {
@@ -692,34 +834,17 @@ async function setJarCookies(
     const url = `https://${host}${cookiePath}`;
 
     try {
-      const result = targetJar.setCookie(
+      await setCookieOnJar(
+        targetJar,
         cookieString,
         url
       );
-
-      if (
-        result &&
-        typeof result.then === "function"
-      ) {
-        tasks.push(
-          Promise.resolve(result).catch(error => {
-            logger(
-              `COOKIE: Failed to install ${name}: ${errMsg(error)}`,
-              "warn"
-            );
-          })
-        );
-      }
     } catch (error) {
       logger(
         `COOKIE: Failed to install ${name}: ${errMsg(error)}`,
         "warn"
       );
     }
-  }
-
-  if (tasks.length) {
-    await Promise.allSettled(tasks);
   }
 }
 
@@ -881,7 +1006,7 @@ async function refreshFacebookSession(
         ).then(saveCookies(targetJar)),
         DEFAULT_REQUEST_TIMEOUT,
         "Facebook session request"
-      );
+      ) as Loose;
 
       lastHtml =
         typeof response?.data === "string"
@@ -1396,7 +1521,7 @@ async function hydrateJarFromDB(
         );
 
         if (pairs.length > 0) {
-          setJarFromPairs(
+          await setJarFromPairsAsync(
             targetJar,
             pairs,
             FACEBOOK_COOKIE_DOMAIN
@@ -1502,10 +1627,10 @@ async function hydrateJarFromDB(
 /* API cookie installation                                                    */
 /* -------------------------------------------------------------------------- */
 
-function installApiCookies(
+async function installApiCookies(
   targetJar: Loose,
   response: Loose
-): number {
+): Promise<number> {
   if (!response || typeof response !== "object") {
     return 0;
   }
@@ -1528,7 +1653,7 @@ function installApiCookies(
     return 0;
   }
 
-  setJarFromPairs(
+  await setJarFromPairsAsync(
     targetJar,
     pairs,
     FACEBOOK_COOKIE_DOMAIN
@@ -1559,7 +1684,7 @@ async function performApiLogin(
     "info"
   );
 
-  const response = await tokens(
+  const response: Loose = await tokens(
     email,
     password,
     twoFactor
@@ -1575,7 +1700,7 @@ async function performApiLogin(
     );
   }
 
-  const installed = installApiCookies(
+  const installed = await installApiCookies(
     targetJar,
     response
   );
@@ -1585,12 +1710,6 @@ async function performApiLogin(
       "API login returned no usable Facebook cookies"
     );
   }
-
-  /*
-   * Allow asynchronous cookie-jar implementations
-   * to finish writing before session validation.
-   */
-  await sleep(300);
 
   const session = await refreshFacebookSession(
     targetJar,
@@ -2058,7 +2177,7 @@ function loginHelper(
       const cookiePairs = cookieInputToPairs(Cookie);
 
       if (cookiePairs.length) {
-        setJarFromPairs(
+        await setJarFromPairsAsync(
           jar,
           cookiePairs,
           FACEBOOK_COOKIE_DOMAIN
@@ -2145,7 +2264,7 @@ function loginHelper(
       ).then(saveCookies(jar)),
       DEFAULT_REQUEST_TIMEOUT,
       "Final Facebook session validation"
-    );
+    ) as Loose;
 
     const finalHtml =
       typeof finalResponse?.data === "string"

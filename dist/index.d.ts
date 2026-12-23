@@ -48,6 +48,7 @@ declare function createApiFacade(params: {
     globalOptions: FcaOptions;
     jar: Loose;
     userID: string;
+    getUserID?: () => string;
     emitter: Loose;
     setOptions: (globalOptions: FcaOptions, options: Record<string, Loose>) => void;
     getAppState: (jar: Loose) => Loose;
@@ -227,7 +228,8 @@ type MqttStreamEvent = MqttEvent | {
     type: "error";
     error: ListenMqttError;
 };
-declare const listenMqtt: (ctx: FcaContext, callback?: (event: MqttStreamEvent) => void) => Loose;
+type Loose$1 = Record<string, any>;
+declare const listenMqtt: (ctx: FcaContext, callback?: (event: MqttStreamEvent) => void) => Loose$1;
 
 declare const DEFAULT_REGIONS: {
     code: string;
