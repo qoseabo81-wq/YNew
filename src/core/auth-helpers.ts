@@ -1,5 +1,5 @@
 export const DEFAULT_REGIONS = [
-  { code: "PRN", name: "Pacific Northwest Region", location: "Khu vá»±c TÃ¢y Báº¯c ThÃ¡i BÃ¬nh DÆ°Æ¡ng" },
+  { code: "PRN", name: "Pacific Northwest Region", location: "Pacific Northwest" },
   { code: "VLL", name: "Valley Region", location: "Valley" },
   { code: "ASH", name: "Ashburn Region", location: "Ashburn" },
   { code: "DFW", name: "Dallas/Fort Worth Region", location: "Dallas/Fort Worth" },
@@ -233,7 +233,7 @@ export function createAuthCore(opts: {
     const res = await loginViaAPI(email, password, twoFactor, apiBaseUrl);
 
     if (res && (res as Loose).ok) {
-      log(`API-LOGIN: Login success - UID: ${(res as Loose).uid}`, "info");
+      log("API-LOGIN: Login successful", "info");
       const t1 = Number(process.hrtime.bigint() - t0) / 1e6;
       log(`Done API login ${Math.round(t1)}ms`, "info");
       return {
