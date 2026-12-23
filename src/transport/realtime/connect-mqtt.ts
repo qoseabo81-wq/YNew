@@ -4,6 +4,7 @@
  */
 import formatMod from "../../utils/format";
 import { buildFacebookMqttUrl } from "./mqtt-endpoint";
+import { shouldEmitPresence, shouldEmitTyping } from "../../domains/realtime/event-filters";
 
 const { formatID } = formatMod;
 
@@ -293,7 +294,7 @@ function createListenMqtt(deps: Loose) {
           for (const dlt of (jsonMessage.deltas || [])) {
             parseDelta(defaultFuncs, api, ctx, globalCallback, { delta: dlt });
           }
-        } else if (topic === "/thread_typing" || topic === "/orca_typing_notifications") {
+        } else if ((topic === "/thread_typing" || topic === "/orca_typing_notifications") && shouldEmitTyping(ctx.globalOptions)) {
           const typ = {
             type: "typ",
             isTyping: !!jsonMessage.state,
@@ -302,7 +303,7 @@ function createListenMqtt(deps: Loose) {
           };
           globalCallback(null, typ);
         } else if (topic === "/orca_presence") {
-          if (!ctx.globalOptions.updatePresence) {
+          if (shouldEmitPresence(ctx.globalOptions)) {
             for (const data of (jsonMessage.list || [])) {
               const presence = { type: "presence", userID: String(data.u), timestamp: data.l * 1000, statuses: data.p };
               globalCallback(null, presence);
