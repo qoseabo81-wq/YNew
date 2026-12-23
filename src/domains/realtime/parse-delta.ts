@@ -36,80 +36,25 @@ function createParseDelta(deps: Loose) {
   const { parseAndCheckLogin } = deps;
   return function parseDelta(defaultFuncs: Loose, api: Loose, ctx: Loose, globalCallback: Loose, { delta }: { delta: Loose }) {
     if (delta.class === "NewMessage") {
-      console.log("🔥 [RAW NEW MESSAGE]", JSON.stringify({
-        actorFbId: delta?.messageMetadata?.actorFbId,
-        threadKey: delta?.messageMetadata?.threadKey,
-        body: delta?.body,
-        messageId: delta?.messageMetadata?.messageId
-      }, null, 2));
-
       const resolveAttachmentUrl = (i: number) => {
         if (!delta.attachments || i === delta.attachments.length || getType(delta.attachments) !== "Array") {
           let fmtMsg;
           try {
-            console.log("🔥 [DELTA KEYS]", Object.keys(delta || {}));
-            console.log("🔥 [METADATA KEYS]", Object.keys(delta?.messageMetadata || {}));
-            console.log("🔥 [DELTA ACTOR CANDIDATES]", JSON.stringify({
-              actorFbId: delta?.messageMetadata?.actorFbId,
-              senderId: delta?.senderId,
-              senderID: delta?.senderID,
-              author: delta?.author,
-              from: delta?.from,
-              messageSenderId: delta?.messageSenderId,
-              message_sender: delta?.message_sender,
-              metadata: delta?.messageMetadata
-            }, null, 2));
-
-console.log("🔥 [DELTA THREAD SUBTYPE]", delta?.messageMetadata?.threadSubtype);
-
-            console.log("🔥 [DELTA KEYS]", Object.keys(delta || {}));
-            console.log("🔥 [METADATA KEYS]", Object.keys(delta?.messageMetadata || {}));
-            console.log("🔥 [DELTA ACTOR CANDIDATES]", JSON.stringify({
-              actorFbId: delta?.messageMetadata?.actorFbId,
-              senderId: delta?.senderId,
-              senderID: delta?.senderID,
-              author: delta?.author,
-              from: delta?.from,
-              messageSenderId: delta?.messageSenderId,
-              message_sender: delta?.message_sender,
-              metadata: delta?.messageMetadata
-            }, null, 2));
-
-            console.log("🔥 [RAW THREAD KEY]", JSON.stringify({
-  class: delta?.class,
-  actorFbId: delta?.messageMetadata?.actorFbId,
-  threadKey: delta?.messageMetadata?.threadKey,
-  body: delta?.body,
-  messageId: delta?.messageMetadata?.messageId
-}, null, 2));
-
-          fmtMsg = formatDeltaMessage(delta);
-          } catch (err) {
+            fmtMsg = formatDeltaMessage(delta);
+          } catch {
             return;
           }
           if (fmtMsg) {
-            console.log("========== MQTT MESSAGE DEBUG ==========");
-            console.log({
-              senderID: String(fmtMsg.senderID),
-              ctxUserID: String(ctx.userID),
-              ctxFbid: String(ctx.fbid),
-              selfListen: ctx.globalOptions.selfListen,
-              same: String(fmtMsg.senderID) === String(ctx.userID),
-              body: fmtMsg.body,
-              threadID: fmtMsg.threadID
-            });
-            console.log("========================================");
-
+            const selfID = ctx.userID || ctx.fbid || "";
             if (
               !ctx.globalOptions.selfListen &&
-              String(fmtMsg.senderID) === String(ctx.userID)
+              selfID &&
+              String(fmtMsg.senderID) === String(selfID)
             ) {
-              console.log("[SELF FILTER] Message ignored");
               return;
             }
 
-            console.log("[EVENT PASS] Message sent to globalCallback");
-            if (typeof ctx._updateThreadFromMessage === "function") {
+          if (typeof ctx._updateThreadFromMessage === "function") {
               try {
                 ctx._updateThreadFromMessage(fmtMsg);
               } catch { }
@@ -444,7 +389,13 @@ console.log("🔥 [DELTA THREAD SUBTYPE]", delta?.messageMetadata?.threadSubtype
         } catch (err) {
           return;
         }
-        if (!ctx.globalOptions.selfListen && formattedEvent.author.toString() === ctx.userID) return;
+        const selfID = ctx.userID || ctx.fbid || "";
+        if (
+          !ctx.globalOptions.selfListen &&
+          selfID &&
+          formattedEvent.author != null &&
+          String(formattedEvent.author) === String(selfID)
+        ) return;
         if (!ctx.loggedIn) return;
         emitThreadInfoEvent(ctx, globalCallback, formattedEvent);
         break;
