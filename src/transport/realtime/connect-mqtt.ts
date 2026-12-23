@@ -3,6 +3,7 @@
  * Connects to edge-chat.facebook.com, subscribes to topics, parses deltas and typing/presence.
  */
 import formatMod from "../../utils/format";
+import { buildFacebookMqttUrl } from "./mqtt-endpoint";
 
 const { formatID } = formatMod;
 
@@ -92,10 +93,12 @@ function createListenMqtt(deps: Loose) {
     };
 
     const cookies = api.getCookies();
-    let host;
-    if (ctx.mqttEndpoint) host = `${ctx.mqttEndpoint}&sid=${sessionID}&cid=${ctx.clientId}`;
-    else if (ctx.region) host = `wss://edge-chat.facebook.com/chat?region=${ctx.region.toLowerCase()}&sid=${sessionID}&cid=${ctx.clientId}`;
-    else host = `wss://edge-chat.facebook.com/chat?sid=${sessionID}&cid=${ctx.clientId}`;
+    const host = buildFacebookMqttUrl(
+      ctx.mqttEndpoint,
+      ctx.region,
+      sessionID,
+      ctx.clientId
+    );
 
     const options: Loose = {
       clientId: "mqttwsclient",
