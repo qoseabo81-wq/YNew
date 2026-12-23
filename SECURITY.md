@@ -18,10 +18,8 @@ This project is designed to be **transparent, auditable, and secure by default**
 - Token-based `loginViaAPI` / `tokensViaAPI` is an explicit opt-in. It sends the email/password supplied by the caller to the configured `apiServer`; no external API host is configured by default.
 - Remote token API URLs must use HTTPS. HTTP is allowed only for localhost development, and redirects are disabled to prevent forwarding credentials to another host.
 - The package version checker may contact the configured npm registry to check for updates; it does not receive Facebook session cookies.
-- Review and trust every external service you configure. Never commit `fca-config.json`, AppState, cookies, API keys, or remote-control tokens.
-- You are responsible for:
-  - Keeping your `fca-config.json`, AppState, and API keys out of version control.
-  - Rotating credentials if you suspect compromise.
+- Review and trust every external service you configure.
+- Keep `fca-config.json`, AppState, cookies, API keys, and remote-control tokens out of version control; rotate credentials if you suspect compromise.
 
 ### Account Safety & Checkpoints
 
