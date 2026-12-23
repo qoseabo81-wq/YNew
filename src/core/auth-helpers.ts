@@ -61,14 +61,63 @@ export function createAuthCore(opts: {
     apiBaseUrl: string | null = null,
     apiKey: string | null = null
   ) {
+    if (
+      typeof email !== "string" ||
+      !email.trim() ||
+      typeof password !== "string" ||
+      !password
+    ) {
+      return { ok: false, message: "Please provide email and password" };
+    }
+
+    const configuredBaseUrl =
+      typeof apiBaseUrl === "string" && apiBaseUrl.trim()
+        ? apiBaseUrl.trim()
+        : typeof config.apiServer === "string"
+          ? config.apiServer.trim()
+          : "";
+
+    if (!configuredBaseUrl) {
+      return {
+        ok: false,
+        message: "Token API login is disabled. Set apiServer explicitly or pass apiBaseUrl."
+      };
+    }
+
+    let endpoint: string;
     try {
-      const baseUrl = apiBaseUrl || config.apiServer || "https://minhdong.site";
-      const endpoint = `${baseUrl}/api/v1/facebook/login_ios`;
+      const base = new URL(configuredBaseUrl);
+      const isLoopback =
+        base.hostname === "localhost" ||
+        base.hostname === "127.0.0.1" ||
+        base.hostname === "[::1]";
+
+      if (base.username || base.password || base.search || base.hash) {
+        return {
+          ok: false,
+          message: "apiServer must not contain credentials, a query, or a fragment."
+        };
+      }
+
+      if (base.protocol !== "https:" && !(base.protocol === "http:" && isLoopback)) {
+        return {
+          ok: false,
+          message: "apiServer must use HTTPS (HTTP is allowed only for localhost development)."
+        };
+      }
+
+      base.pathname = `${base.pathname.replace(/\\/+$/, "")}/api/v1/facebook/login_ios`;
+      endpoint = base.toString();
+    } catch {
+      return { ok: false, message: "apiServer must be a valid absolute URL." };
+    }
+
+    try {
       const xApiKey = apiKey || config.apiKey || null;
 
       const body: Record<string, string> = { email, password };
       if (twoFactor && typeof twoFactor === "string" && twoFactor.trim()) {
-        body.twoFactor = twoFactor.replace(/\s+/g, "").toUpperCase();
+        body.twoFactor = twoFactor.replace(/\\s+/g, "").toUpperCase();
       }
 
       const headers: Record<string, string> = {
@@ -80,7 +129,7 @@ export function createAuthCore(opts: {
         headers["x-api-key"] = xApiKey;
       }
 
-      log(`API-LOGIN: Attempting login for ${mask(email, 2)} via iOS API`, "info");
+      log(`API-LOGIN: Attempting login for ${mask(email, 2)} via configured API`, "info");
 
       const response = await axiosBase({
         method: "POST",
@@ -88,14 +137,18 @@ export function createAuthCore(opts: {
         headers,
         data: body,
         timeout: 60000,
+        maxRedirects: 0,
         validateStatus: () => true
       });
 
-      if (response.status === 200 && response.data) {
+      if (response?.status === 200 && response.data) {
         const data = response.data;
         if (data.error) {
-          log(`API-LOGIN: Login failed - ${data.error}`, "error");
-          return { ok: false, message: data.error };
+          log("API-LOGIN: Configured API rejected the login request", "error");
+          return {
+            ok: false,
+            message: typeof data.error === "string" ? data.error : "API login failed"
+          };
         }
 
         const uid = data.uid || data.user_id || data.userId || null;
@@ -103,11 +156,9 @@ export function createAuthCore(opts: {
         const cookie = data.cookie || data.cookies || null;
 
         if (!uid && !accessToken && !cookie) {
-          log("API-LOGIN: Response missing required fields (uid, access_token, cookie)", "warn");
+          log("API-LOGIN: Response missing required session fields", "warn");
           return { ok: false, message: "Invalid response from API" };
         }
-
-        log(`API-LOGIN: Login successful for UID: ${uid || "Loose"}`, "info");
 
         let cookies: Array<Record<string, string>> = [];
         if (typeof cookie === "string") {
@@ -117,6 +168,7 @@ export function createAuthCore(opts: {
             if (eq <= 0) continue;
             const key = pair.slice(0, eq).trim();
             const value = pair.slice(eq + 1).trim();
+            if (!/^[a-zA-Z0-9_-]+$/.test(key)) continue;
             cookies.push({
               key,
               value,
@@ -125,13 +177,23 @@ export function createAuthCore(opts: {
             });
           }
         } else if (Array.isArray(cookie)) {
-          cookies = cookie.map((c: Loose) => ({
-            key: c.key || c.name,
-            value: c.value,
-            domain: c.domain || ".facebook.com",
-            path: c.path || "/"
-          }));
+          cookies = cookie
+            .filter((c: Loose) =>
+              c &&
+              typeof (c.key || c.name) === "string" &&
+              /^[a-zA-Z0-9_-]+$/.test(c.key || c.name) &&
+              c.value !== undefined &&
+              c.value !== null
+            )
+            .map((c: Loose) => ({
+              key: c.key || c.name,
+              value: String(c.value),
+              domain: ".facebook.com",
+              path: typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/"
+            }));
         }
+
+        log("API-LOGIN: Login successful via configured API", "info");
 
         return {
           ok: true,
@@ -142,18 +204,16 @@ export function createAuthCore(opts: {
         };
       }
 
-      const errorMsg = response.data && response.data.error
-        ? response.data.error
-        : response.data && response.data.message
-          ? response.data.message
-          : `HTTP ${response.status}`;
-
-      log(`API-LOGIN: Login failed - ${errorMsg}`, "error");
-      return { ok: false, message: errorMsg };
+      const status = Number(response?.status) || 0;
+      log(`API-LOGIN: Configured API request failed (HTTP ${status || "unknown"})`, "error");
+      return {
+        ok: false,
+        message: `API login failed (HTTP ${status || "unknown"})`
+      };
     } catch (error: Loose) {
-      const errMsg = error && error.message ? error.message : String(error);
-      log(`API-LOGIN: Request failed - ${errMsg}`, "error");
-      return { ok: false, message: errMsg };
+      const code = error && typeof error.code === "string" ? error.code : "NETWORK_ERROR";
+      log(`API-LOGIN: Configured API request failed (${code})`, "error");
+      return { ok: false, message: `API login request failed (${code})` };
     }
   }
 
