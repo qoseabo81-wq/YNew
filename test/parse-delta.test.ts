@@ -141,6 +141,44 @@ function testSelfMessageAllowed() {
   );
 }
 
+function testSelfMessageBlockedUsesFbidFallback() {
+  const ctx = createCtx(false);
+  delete ctx.userID;
+  (ctx as any).fbid = "100000000001";
+
+  let calls = 0;
+  runParse(
+    ctx,
+    createMessageDelta("100000000001", "message from bot"),
+    () => {
+      calls++;
+    }
+  );
+
+  assert.strictEqual(calls, 0);
+  console.log("PASS self filtering falls back to fbid");
+}
+
+function testMessageParserDoesNotLogPrivateBody() {
+  const ctx = createCtx(false);
+  const originalLog = console.log;
+  const output: string[] = [];
+  console.log = (...args: any[]) => output.push(args.map(String).join(" "));
+
+  try {
+    runParse(
+      ctx,
+      createMessageDelta("100000000002", "private-message-content"),
+      () => {}
+    );
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.deepStrictEqual(output, []);
+  console.log("PASS message parser does not print message contents");
+}
+
 function testGroupMessage() {
   const ctx = createCtx(false);
 
@@ -168,6 +206,8 @@ function run() {
   testOtherUserMessage();
   testSelfMessageBlocked();
   testSelfMessageAllowed();
+  testSelfMessageBlockedUsesFbidFallback();
+  testMessageParserDoesNotLogPrivateBody();
   testGroupMessage();
 
   console.log("ALL PARSE DELTA TESTS PASSED");
