@@ -12,6 +12,7 @@ export function buildFacebookMqttUrl(
   clientId: string
 ): string {
   let target = new URL("wss://edge-chat.facebook.com/chat");
+  let acceptedPageEndpoint = false;
 
   if (typeof endpoint === "string" && endpoint.trim()) {
     try {
@@ -26,11 +27,18 @@ export function buildFacebookMqttUrl(
 
       if (trusted) {
         target = candidate;
+        acceptedPageEndpoint = true;
       }
     } catch {
       // Invalid or untrusted endpoints fall back to the official host.
     }
-  } else if (typeof region === "string" && /^[a-z0-9-]{1,16}$/i.test(region)) {
+  }
+
+  if (
+    !acceptedPageEndpoint &&
+    typeof region === "string" &&
+    /^[a-z0-9-]{1,16}$/i.test(region)
+  ) {
     target.searchParams.set("region", region.toLowerCase());
   }
 
