@@ -9,6 +9,8 @@ type ListenerCallback = (error: ListenMqttError | null, event?: MqttEvent | null
 export interface RealtimeMessageEmitter {
   stopListening: (callback?: () => void) => void;
   stopListeningAsync: () => Promise<void>;
+  pauseListening: (callback?: () => void) => void;
+  pauseListeningAsync: () => Promise<void>;
   [key: string]: Loose;
 }
 
@@ -199,7 +201,10 @@ export function createRealtimeListener(deps: RealtimeListenerDeps) {
       });
     }
 
-    function endQuietly(next?: () => void) {
+    function endQuietly(
+      next?: () => void,
+      preserveSessionResources = false
+    ) {
       const finish = () => {
         try {
           if (ctx.mqttClient) {
@@ -229,27 +234,29 @@ export function createRealtimeListener(deps: RealtimeListenerDeps) {
         if (ctx.tasks && ctx.tasks instanceof Map) {
           ctx.tasks.clear();
         }
-        if (ctx._userInfoIntervals && Array.isArray(ctx._userInfoIntervals)) {
-          ctx._userInfoIntervals.forEach((interval: NodeJS.Timeout) => {
+        if (!preserveSessionResources) {
+          if (ctx._userInfoIntervals && Array.isArray(ctx._userInfoIntervals)) {
+            ctx._userInfoIntervals.forEach((interval: NodeJS.Timeout) => {
+              try {
+                clearInterval(interval);
+              } catch { }
+            });
+            ctx._userInfoIntervals = [];
+          }
+          if (ctx._autoSaveInterval && Array.isArray(ctx._autoSaveInterval)) {
+            ctx._autoSaveInterval.forEach((interval: NodeJS.Timeout) => {
+              try {
+                clearInterval(interval);
+              } catch { }
+            });
+            ctx._autoSaveInterval = [];
+          }
+          if (ctx._scheduler && typeof ctx._scheduler.destroy === "function") {
             try {
-              clearInterval(interval);
+              ctx._scheduler.destroy();
             } catch { }
-          });
-          ctx._userInfoIntervals = [];
-        }
-        if (ctx._autoSaveInterval && Array.isArray(ctx._autoSaveInterval)) {
-          ctx._autoSaveInterval.forEach((interval: NodeJS.Timeout) => {
-            try {
-              clearInterval(interval);
-            } catch { }
-          });
-          ctx._autoSaveInterval = [];
-        }
-        if (ctx._scheduler && typeof ctx._scheduler.destroy === "function") {
-          try {
-            ctx._scheduler.destroy();
-          } catch { }
-          ctx._scheduler = undefined;
+            ctx._scheduler = undefined;
+          }
         }
         next?.();
       };
@@ -326,6 +333,45 @@ export function createRealtimeListener(deps: RealtimeListenerDeps) {
             this.stopListening(resolve);
           });
         }
+
+        /**
+         * Pause only the realtime transport while keeping the authenticated
+         * session's scheduler and background resources intact. Unlike a full
+         * stop, this is safe for temporary idle standby and later reconnection.
+         */
+        pauseListening(callback2?: () => void) {
+          const cb = callback2 || function () { };
+          logger("mqtt pause requested", "info");
+          globalCallback = identity;
+
+          if (ctx._autoCycleTimer) {
+            clearInterval(ctx._autoCycleTimer);
+            ctx._autoCycleTimer = null;
+          }
+          if (ctx._reconnectTimer) {
+            clearTimeout(ctx._reconnectTimer);
+            ctx._reconnectTimer = null;
+          }
+          if (ctx._getSeqRetryTimer) {
+            clearTimeout(ctx._getSeqRetryTimer);
+            ctx._getSeqRetryTimer = null;
+          }
+
+          ctx._ending = true;
+          unsubAll(() =>
+            endQuietly(() => {
+              logger("mqtt paused; session resources preserved", "info");
+              cb();
+              conf = mqttConf(ctx, conf);
+            }, true)
+          );
+        }
+
+        async pauseListeningAsync(): Promise<void> {
+          return new Promise((resolve) => {
+            this.pauseListening(resolve);
+          });
+        }
       }
 
       const msgEmitter = new MessageEmitter();
@@ -372,6 +418,8 @@ export function createRealtimeListener(deps: RealtimeListenerDeps) {
 
       api.stopListening = msgEmitter.stopListening;
       api.stopListeningAsync = msgEmitter.stopListeningAsync;
+      api.pauseListening = msgEmitter.pauseListening;
+      api.pauseListeningAsync = msgEmitter.pauseListeningAsync;
 
       let currentOriginalCallback = originalCallback;
       let currentGlobalCallback = globalCallback;
