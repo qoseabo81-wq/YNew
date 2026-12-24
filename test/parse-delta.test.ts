@@ -17,7 +17,14 @@ function createCtx(selfListen: boolean) {
   };
 }
 
-function createMessageDelta(senderID: string, body: string) {
+function createMessageDelta(
+  senderID: string,
+  body: string,
+  threadKey: any = {
+    threadFbId: "200000000001",
+    otherUserFbId: null
+  }
+) {
   return {
     class: "NewMessage",
 
@@ -26,10 +33,7 @@ function createMessageDelta(senderID: string, body: string) {
     messageMetadata: {
       actorFbId: senderID,
 
-      threadKey: {
-        threadFbId: "200000000001",
-        otherUserFbId: null
-      },
+      threadKey,
 
       messageId: "mid.test.123",
 
@@ -88,6 +92,36 @@ function testOtherUserMessage() {
   assert.strictEqual(received.body, "hello from another user");
 
   console.log("PASS other user's message is delivered");
+}
+
+function testDirectMessage() {
+  const ctx = createCtx(false);
+  const senderID = "100000000002";
+  let received: any = null;
+
+  runParse(
+    ctx,
+    createMessageDelta(
+      senderID,
+      "hello direct message",
+      {
+        threadFbId: null,
+        otherUserFbId: senderID
+      }
+    ),
+    (_err, event) => {
+      received = event;
+    }
+  );
+
+  assert.ok(received);
+  assert.strictEqual(received.type, "message");
+  assert.strictEqual(received.senderID, senderID);
+  assert.strictEqual(received.threadID, senderID);
+  assert.strictEqual(received.isGroup, false);
+  assert.strictEqual(received.body, "hello direct message");
+
+  console.log("PASS direct message is formatted as a one-to-one thread");
 }
 
 function testSelfMessageBlocked() {
@@ -204,6 +238,7 @@ function testGroupMessage() {
 
 function run() {
   testOtherUserMessage();
+  testDirectMessage();
   testSelfMessageBlocked();
   testSelfMessageAllowed();
   testSelfMessageBlockedUsesFbidFallback();
