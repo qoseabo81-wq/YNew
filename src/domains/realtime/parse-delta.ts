@@ -46,7 +46,20 @@ function createParseDelta(deps: Loose) {
           let fmtMsg;
           try {
             fmtMsg = formatDeltaMessage(delta);
-          } catch {
+          } catch (error: Loose) {
+            const errMsg = error && error.message
+              ? error.message
+              : String(error || "Unknown error");
+            const metadata = delta && delta.messageMetadata || {};
+            const threadKey = metadata.threadKey || {};
+            const threadKeyFields = Object.keys(threadKey).sort().join(",") || "none";
+            const attachmentCount = Array.isArray(delta.attachments)
+              ? delta.attachments.length
+              : "invalid";
+            logger(
+              `parseDelta NewMessage format error: ${errMsg}; metadata=${!!delta.messageMetadata}; threadKeyFields=${threadKeyFields}; attachments=${attachmentCount}`,
+              "warn"
+            );
             return;
           }
           if (fmtMsg) {
