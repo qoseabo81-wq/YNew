@@ -27,7 +27,8 @@
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "build": "tsup && node scripts/cjs-bridge.cjs",
     "build:types": "tsc -p tsconfig.build.json --emitDeclarationOnly",
-    "coverage": "c8 --exclude=\"node_modules/**\" --exclude=\"test/**\" --exclude=\"coverage/**\" node ./test/fca.test.cjs"
+    "coverage": "c8 --exclude=\"node_modules/**\" --exclude=\"test/**\" --exclude=\"coverage/**\" node ./test/fca.test.cjs",
+    "prepare": "npm run build"
   },
   "repository": {
     "type": "git",
