@@ -234,6 +234,27 @@ api.listenMqtt((err, event) => {
 
 When the connection drops, the library schedules a reconnect with debounce and jitter. The old MQTT client is fully cleaned up (`removeAllListeners` + `end`) before a new one is created. Configure the reconnect interval through `fca-config.json` → `mqtt.reconnectInterval`.
 
+### Temporary pause for idle standby
+
+Use `pauseListeningAsync()` when you need to disconnect MQTT temporarily without logging out or destroying session-level resources:
+
+```javascript
+// MQTT is connected and the API is authenticated.
+await api.pauseListeningAsync();
+
+// The MQTT/WebSocket transport is closed, but the authenticated HTTP
+// session, scheduler, scheduled messages, and session intervals remain.
+api.setOptions({ online: true });
+api.listenMqtt((err, event) => {
+  if (err) return console.error(err);
+  // handle event
+});
+```
+
+- `pauseListeningAsync()` / `pauseListening()` preserve the scheduler and session intervals.
+- `stopListeningAsync()` / `stopListening()` perform a full stop and clean up those resources.
+- Pausing MQTT does **not** provide push delivery while disconnected. To wake automatically, an application must use a separate inbox polling or webhook channel.
+
 ---
 
 ## 5. MessengerBot — Event-Driven Interface
